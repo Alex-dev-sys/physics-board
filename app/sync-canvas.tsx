@@ -2,7 +2,7 @@
 import { useMemo } from 'react'
 import { useSync } from '@tldraw/sync'
 import { FileHelpers, Tldraw, type Editor, type TLAssetStore, type TLComponents } from 'tldraw'
-import { isPdfAsset, removeUnusedPdfAssets } from './pdf-assets'
+import { isFileAsset, removeUnusedPdfAssets } from './pdf-assets'
 import { createBoardSchema } from './pdf-schema.mjs'
 import { pdfShapeUtils } from './pdf-shape'
 
@@ -31,7 +31,7 @@ export async function createLocalRoom(editor:Editor) {
  // The local editor stores blobs in IndexedDB; turn those into portable data
  // before handing the snapshot to the shared store.
  for(const record of Object.values(snapshot.store)){
-  if(record.typeName!=='asset'||(record.type!=='image'&&!isPdfAsset(record)))continue
+  if(record.typeName!=='asset'||(record.type!=='image'&&!isFileAsset(record)))continue
   const url=await editor.resolveAssetUrl(record.id,{shouldResolveToOriginal:true})
   if(!url)throw new Error('Не удалось найти файл на доске')
   const response=await fetch(url)

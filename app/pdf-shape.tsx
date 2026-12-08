@@ -2,10 +2,10 @@
 
 import { useEffect, useRef, useState, type PointerEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { ChevronLeft, ChevronRight, Copy, Download, File as FileIcon, FileText, Link2, LoaderCircle, MoreHorizontal, PanelTop, Scan, Trash2 } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Copy, Download, Eye, File as FileIcon, FileText, Link2, LoaderCircle, MoreHorizontal, PanelTop, Scan, Trash2, X } from 'lucide-react'
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
 import { AssetRecordType, BaseBoxShapeUtil, createShapeId, HTMLContainer, Rectangle2d, useEditor, useValue, type Editor, type VecLike } from 'tldraw'
-import { createPdfAsset, isPdfAsset, pdfMimeType, pdfWidth, type PdfShape } from './pdf-assets'
+import { createFileAsset, isDocxAsset, isFileAsset, isPdfAsset, isPdfFile, pdfMimeType, pdfWidth, type PdfShape } from './pdf-assets'
 import { pdfCardHeight, pdfShapeProps } from './pdf-schema.mjs'
 import { roomToken } from './workspace-data'
 
@@ -30,32 +30,42 @@ export class PdfShapeUtil extends BaseBoxShapeUtil<PdfShape> {
  }
  override getText(shape: PdfShape) {
   const asset = this.editor.getAsset(shape.props.assetId)
-  return isPdfAsset(asset) ? asset.props.title : ''
+  return isFileAsset(asset) ? asset.props.title : ''
  }
  override onDoubleClick(shape: PdfShape) {
+  if (!isPdfAsset(this.editor.getAsset(shape.props.assetId))) {
+   window.dispatchEvent(new CustomEvent(openFileEvent, { detail: shape.id }))
+   return
+  }
   return { id: shape.id, type: 'pdf' as const, props: { compact: !shape.props.compact } }
  }
  override indicator(shape: PdfShape) {
   return shape.props.h ? <rect width={shape.props.w} height={displayHeight(shape.props)} rx={shape.props.compact ? 14 : 0}/> : null
  }
- component(shape: PdfShape) { return <PdfOnBoard shape={shape}/> }
+ component(shape: PdfShape) { return <FileOnBoard shape={shape}/> }
 }
 
 export const pdfShapeUtils = [PdfShapeUtil]
+const openFileEvent = 'board-file-open'
 
-export async function addPdfToBoard(editor: Editor, file: File, center: VecLike) {
- const asset = createPdfAsset(file.name, null)
+/** Place a PDF as a page, or any other file as a card that can be opened and downloaded. */
+export async function addFileToBoard(editor: Editor, file: File, center: VecLike) {
+ const pdf = isPdfFile(file)
+ const asset = createFileAsset(file)
  const id = createShapeId()
  const w = Math.min(pdfWidth, editor.getViewportPageBounds().width * 0.72)
- editor.markHistoryStoppingPoint('Добавить PDF')
+ editor.markHistoryStoppingPoint(pdf ? 'Добавить PDF' : 'Добавить файл')
  editor.run(() => {
   editor.createAssets([asset])
-  editor.createShape<PdfShape>({ id, type: 'pdf', x: center.x - w / 2, y: center.y - pdfCardHeight / 2, props: { w, assetId: asset.id } })
+  editor.createShape<PdfShape>({
+   id, type: 'pdf', x: center.x - w / 2, y: center.y - pdfCardHeight / 2,
+   props: pdf ? { w, assetId: asset.id } : { w, assetId: asset.id, h: pdfCardHeight, compact: true },
+  })
   editor.setCurrentTool('select').select(id)
  })
  if (!editor.getShape(id)) return
  try {
-  const source = file.type === pdfMimeType ? file : new File([file], file.name, { type: pdfMimeType })
+  const source = !pdf || file.type === pdfMimeType ? file : new File([file], file.name, { type: pdfMimeType })
   const { src } = await editor.uploadAsset(asset, source)
   if (!editor.isDisposed && editor.getAsset(asset.id)) editor.updateAssets([{ ...asset, props: { ...asset.props, src } }])
  } catch {
@@ -65,6 +75,177 @@ export async function addPdfToBoard(editor: Editor, file: File, center: VecLike)
 }
 
 type Area = { x: number; y: number; w: number; h: number }
+
+async function readAsset(editor: Editor, assetId: PdfShape['props']['assetId']): Promise<Blob> {
+ const url = await editor.resolveAssetUrl(assetId, { shouldResolveToOriginal: true })
+ const response = url && await fetch(url)
+ if (!response || !response.ok) throw new Error()
+ return response.blob()
+}
+
+async function downloadAsset(editor: Editor, assetId: PdfShape['props']['assetId'], name: string) {
+ const objectUrl = URL.createObjectURL(await readAsset(editor, assetId))
+ const link = document.createElement('a')
+ link.href = objectUrl
+ link.download = name
+ link.click()
+ setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+}
+
+async function copyShapeLink(editor: Editor, id: PdfShape['id']) {
+ const url = editor.createDeepLink({ to: { type: 'shapes', shapeIds: [id] }, param: 'pdf' })
+ if (roomToken(url.hash) || roomToken(url.hash, 'room')) url.searchParams.delete('id')
+ await navigator.clipboard.writeText(url.href)
+}
+
+function FileOnBoard({ shape }: { shape: PdfShape }) {
+ const editor = useEditor()
+ const other = useValue('board file kind', () => {
+  const asset = editor.getAsset(shape.props.assetId)
+  return isFileAsset(asset) && !isPdfAsset(asset)
+ }, [editor, shape.props.assetId])
+ return other ? <OtherFileOnBoard shape={shape}/> : <PdfOnBoard shape={shape}/>
+}
+
+function formatSize(bytes: unknown) {
+ if (typeof bytes !== 'number' || !Number.isFinite(bytes)) return ''
+ if (bytes < 1024) return `${bytes} Б`
+ if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} КБ`
+ return `${(bytes / 1024 / 1024).toFixed(1).replace('.', ',')} МБ`
+}
+
+function OtherFileOnBoard({ shape }: { shape: PdfShape }) {
+ const editor = useEditor()
+ const { id, props: { assetId, w } } = shape
+ const asset = useValue('file asset', () => editor.getAsset(assetId), [editor, assetId])
+ const selected = useValue('file selection', () => editor.getOnlySelectedShapeId() === id && editor.getCurrentToolId() === 'select', [editor, id])
+ const [previewing, setPreviewing] = useState(false)
+ const [message, setMessage] = useState('')
+ const file = isFileAsset(asset) ? asset : null
+ const name = file?.props.title || 'Файл'
+ const extension = (/\.([a-z0-9]{1,5})$/i.exec(name)?.[1] ?? 'файл').toUpperCase()
+ const canPreview = isDocxAsset(asset)
+ const status = !file ? 'Файл недоступен' : file.meta.uploadFailed ? 'Не удалось загрузить файл' : !file.props.src ? 'Загружается…' : ''
+ const open = () => {
+  if (!file?.props.src) return
+  if (canPreview) setPreviewing(true)
+  else void download()
+ }
+ const download = async () => {
+  try {
+   await downloadAsset(editor, assetId, name)
+  } catch {
+   setMessage('Не удалось скачать файл')
+  }
+ }
+ const openRef = useRef(open)
+ openRef.current = open
+ useEffect(() => {
+  const onOpen = (event: Event) => { if ((event as CustomEvent).detail === id) openRef.current() }
+  window.addEventListener(openFileEvent, onOpen)
+  return () => window.removeEventListener(openFileEvent, onOpen)
+ }, [id])
+ useEffect(() => setMessage(''), [selected])
+
+ return <HTMLContainer className="board-pdf" aria-label={name} style={{ width: w, height: pdfCardHeight }}>
+  <div className="board-pdf-card" role={status ? 'status' : undefined}>
+   <span className="board-pdf-file" aria-hidden="true"><FileIcon size={35}/><b className={canPreview ? 'is-word' : 'is-other'}>{extension}</b></span>
+   <div className="board-pdf-card-copy"><strong title={name}>{name}</strong><span>{status || [formatSize(file?.meta.size), canPreview ? 'Дважды нажмите, чтобы открыть' : 'Дважды нажмите, чтобы скачать'].filter(Boolean).join(' · ')}</span></div>
+   {status === 'Загружается…' && <LoaderCircle className="board-pdf-spinner" size={20} aria-hidden="true"/>}
+  </div>
+  {selected && <FileToolbar shapeId={id} name={name} canOpen={canPreview && !!file?.props.src} canDownload={!!file?.props.src} message={message}
+   open={() => setPreviewing(true)} download={() => void download()}
+   copyLink={() => void copyShapeLink(editor, id).then(() => setMessage('Ссылка скопирована'), () => setMessage('Не удалось скопировать ссылку'))}
+   duplicate={() => editor.duplicateShapes([id], { x: 24, y: 24 })} remove={() => editor.deleteShapes([id])}/>}
+  {previewing && <DocxPreview editor={editor} assetId={assetId} name={name} download={() => void download()} close={() => setPreviewing(false)}/>}
+ </HTMLContainer>
+}
+
+function useToolbarPosition(shapeId: PdfShape['id'], compact: boolean) {
+ const editor = useEditor()
+ return useValue('board file toolbar position', () => {
+  const bounds = editor.getShapePageBounds(shapeId)
+  if (!bounds || !bounds.collides(editor.getViewportPageBounds())) return null
+  const point = editor.pageToViewport({ x: bounds.center.x, y: bounds.minY })
+  const viewport = editor.getViewportScreenBounds()
+  const margin = Math.min(566, viewport.w - 24) / 2 + 12
+  const offset = compact ? -(viewport.w <= 580 ? 70 : 50) : 10
+  return {
+   left: Math.max(margin, Math.min(viewport.w - margin, point.x)),
+   top: Math.max(78, Math.min(viewport.h - 90, point.y + offset)),
+  }
+ }, [editor, shapeId, compact])
+}
+
+function FileToolbar({ shapeId, name, canOpen, canDownload, message, open, download, copyLink, duplicate, remove }: {
+ shapeId: PdfShape['id']; name: string; canOpen: boolean; canDownload: boolean; message: string;
+ open: () => void; download: () => void; copyLink: () => void; duplicate: () => void; remove: () => void;
+}) {
+ const editor = useEditor()
+ const position = useToolbarPosition(shapeId, true)
+ if (!position) return null
+ return createPortal(<div className="board-pdf-controls" style={position} onPointerDown={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()}>
+  <div className="board-pdf-toolbar" role="toolbar" aria-label={`Действия с ${name}`}>
+   <span className="board-pdf-title" title={name}>{name}</span>
+   <div className="board-pdf-tools">
+    <button title="Открыть документ" disabled={!canOpen} onClick={open}><Eye size={18}/></button>
+    <button title="Скачать файл" disabled={!canDownload} onClick={download}><Download size={18}/></button>
+    <button title="Копировать ссылку на файл" onClick={copyLink}><Link2 size={18}/></button>
+    <button title="Дублировать" onClick={duplicate}><Copy size={17}/></button>
+    <button title="Удалить файл" onClick={remove}><Trash2 size={17}/></button>
+   </div>
+  </div>
+  {message && <span className="board-pdf-action" role="status">{message}</span>}
+ </div>, editor.getContainer())
+}
+
+function DocxPreview({ editor, assetId, name, download, close }: {
+ editor: Editor; assetId: PdfShape['props']['assetId']; name: string; download: () => void; close: () => void;
+}) {
+ const body = useRef<HTMLDivElement>(null)
+ const dialog = useRef<HTMLDivElement>(null)
+ const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading')
+ const closeRef = useRef(close)
+ closeRef.current = close
+ useEffect(() => {
+  const element = dialog.current
+  if (!element) return
+  element.focus()
+  // The board's shortcuts listen on the document; keep keys such as Delete inside the dialog.
+  const onKey = (event: KeyboardEvent) => {
+   event.stopPropagation()
+   if (event.key === 'Escape') closeRef.current()
+  }
+  element.addEventListener('keydown', onKey)
+  return () => element.removeEventListener('keydown', onKey)
+ }, [])
+ useEffect(() => {
+  let disposed = false
+  void (async () => {
+   try {
+    const [blob, { renderAsync }] = await Promise.all([readAsset(editor, assetId), import('docx-preview')])
+    if (disposed || !body.current) return
+    body.current.replaceChildren()
+    await renderAsync(blob, body.current, undefined, { inWrapper: true, ignoreLastRenderedPageBreak: true, breakPages: true })
+    if (!disposed) setState('ready')
+   } catch {
+    if (!disposed) setState('failed')
+   }
+  })()
+  return () => { disposed = true }
+ }, [editor, assetId])
+ return createPortal(<div className="board-file-preview" onPointerDown={event => { event.stopPropagation(); if (event.target === event.currentTarget) close() }} onWheel={event => event.stopPropagation()}>
+  <div className="board-file-preview-window" role="dialog" aria-modal="true" aria-label={name} tabIndex={-1} ref={dialog}>
+   <header>
+    <strong title={name}>{name}</strong>
+    <button title="Скачать файл" onClick={download}><Download size={18}/></button>
+    <button title="Закрыть" onClick={close}><X size={18}/></button>
+   </header>
+   {state !== 'ready' && <p role="status">{state === 'loading' ? 'Документ открывается…' : 'Не удалось открыть документ. Скачайте файл, чтобы посмотреть его.'}</p>}
+   <div className="board-file-preview-body" ref={body} hidden={state === 'failed'}/>
+  </div>
+ </div>, document.body)
+}
 
 function PdfOnBoard({ shape }: { shape: PdfShape }) {
  const editor = useEditor()
@@ -100,8 +281,22 @@ function PdfOnBoard({ shape }: { shape: PdfShape }) {
     const [url, library] = await Promise.all([editor.resolveAssetUrl(assetId, { shouldResolveToOriginal: true }), import('pdfjs-dist')])
     if (disposed) return
     if (!url) throw new Error()
+    // Read the whole file once. Room files use signed URLs that expire after an
+    // hour, and later pages would otherwise be fetched from that URL on demand.
+    const response = await fetch(url)
+    if (!response.ok) throw new Error()
+    const data = new Uint8Array(await response.arrayBuffer())
+    if (disposed) return
     library.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs'
-    const loading = library.getDocument({ url })
+    const assets = (folder: string) => new URL(`/pdfjs/${folder}/`, location.origin).href
+    const loading = library.getDocument({
+     data,
+     wasmUrl: assets('wasm'),
+     cMapUrl: assets('cmaps'),
+     cMapPacked: true,
+     standardFontDataUrl: assets('standard_fonts'),
+     iccUrl: assets('iccs'),
+    })
     task = loading
     const document = await loading.promise
     if (!disposed) setDoc(document)
@@ -203,24 +398,14 @@ function PdfOnBoard({ shape }: { shape: PdfShape }) {
  }
  const download = async () => {
   try {
-   const url = await editor.resolveAssetUrl(assetId, { shouldResolveToOriginal: true })
-   const response = url && await fetch(url)
-   if (!response || !response.ok) throw new Error()
-   const objectUrl = URL.createObjectURL(await response.blob())
-   const link = document.createElement('a')
-   link.href = objectUrl
-   link.download = name
-   link.click()
-   setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+   await downloadAsset(editor, assetId, name)
   } catch {
    setActionMessage('Не удалось скачать PDF')
   }
  }
  const copyLink = async () => {
   try {
-   const url = editor.createDeepLink({ to: { type: 'shapes', shapeIds: [id] }, param: 'pdf' })
-   if (roomToken(url.hash) || roomToken(url.hash, 'room')) url.searchParams.delete('id')
-   await navigator.clipboard.writeText(url.href)
+   await copyShapeLink(editor, id)
    setActionMessage('Ссылка скопирована')
   } catch {
    setActionMessage('Не удалось скопировать ссылку')
@@ -269,18 +454,7 @@ function PdfToolbar({ shapeId, name, compact, page, pages, ready, busy, cropping
 }) {
  const editor = useEditor()
  const [menu, setMenu] = useState(false)
- const position = useValue('PDF toolbar position', () => {
-  const bounds = editor.getShapePageBounds(shapeId)
-  if (!bounds || !bounds.collides(editor.getViewportPageBounds())) return null
-  const point = editor.pageToViewport({ x: bounds.center.x, y: bounds.minY })
-  const viewport = editor.getViewportScreenBounds()
-  const margin = Math.min(566, viewport.w - 24) / 2 + 12
-  const offset = compact ? -(viewport.w <= 580 ? 70 : 50) : 10
-  return {
-   left: Math.max(margin, Math.min(viewport.w - margin, point.x)),
-   top: Math.max(78, Math.min(viewport.h - 90, point.y + offset)),
-  }
- }, [editor, shapeId, compact])
+ const position = useToolbarPosition(shapeId, compact)
  if (!position) return null
  return createPortal(<div className="board-pdf-controls" style={position} onPointerDown={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()}>
   <div className="board-pdf-toolbar" role="toolbar" aria-label={`Действия с ${name}`}>

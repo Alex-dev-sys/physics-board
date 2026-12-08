@@ -59,10 +59,12 @@ export async function uploadRoomMaterial(roomId:string, file:Blob, client:Supaba
   validateRoomId(roomId)
   if (file.size > 50*1024*1024) throw new Error('Максимальный размер файла — 50 МБ')
   const extensions:Record<string,string> = {'image/png':'png','image/jpeg':'jpg','image/webp':'webp','image/gif':'gif','application/pdf':'pdf'}
-  const extension=extensions[file.type]
-  if (!extension) throw new Error('Этот формат файла не поддерживается')
+  // Other files (Word, archives, …) are stored as opaque bytes, so the storage
+  // domain never serves them as pages. The board keeps their name and type.
+  const extension=extensions[file.type]??'bin'
+  const contentType=extensions[file.type]?file.type:'application/octet-stream'
   const path=`${roomId}/${crypto.randomUUID()}.${extension}`
-  const { error }=await client.storage.from(bucket).upload(path,file,{contentType:file.type,upsert:false})
+  const { error }=await client.storage.from(bucket).upload(path,file,{contentType,upsert:false})
   if(error)throw new Error('Не удалось загрузить файл')
   return path
 }

@@ -31,9 +31,35 @@ export function isPdfFile(file: File) {
  return file.type === pdfMimeType || ((!file.type || file.type === 'application/octet-stream') && /\.pdf$/i.test(file.name))
 }
 
+/** Any file placed on the board as a card: a PDF, a Word document or another file. */
+export function createFileAsset(file: File, src: string | null = null): TLBookmarkAsset {
+ if (isPdfFile(file)) return createPdfAsset(file.name, src)
+ return {
+  id: AssetRecordType.createId(), typeName: 'asset', type: 'bookmark',
+  props: { title: file.name, description: '', favicon: '', image: '', src },
+  meta: { mimeType: file.type || 'application/octet-stream', size: file.size },
+ }
+}
+
+/** Bookmark assets made by the board carry the file's type; link previews do not. */
+export function isFileAsset(asset: TLAsset | undefined): asset is TLBookmarkAsset {
+ return asset?.type === 'bookmark' && typeof asset.meta.mimeType === 'string'
+}
+
+export const docxMimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+
+export function isDocxAsset(asset: TLAsset | undefined): asset is TLBookmarkAsset {
+ return isFileAsset(asset) && (asset.meta.mimeType === docxMimeType || /\.docx$/i.test(asset.props.title))
+}
+
+/** Images keep opening in windows; every other file becomes a card on the board. */
+export function isBoardFile(file: File) {
+ return isPdfFile(file) || !file.type.startsWith('image/')
+}
+
 export function removeUnusedPdfAssets({ store }: TLStoreSnapshot) {
  const ids = new Set(Object.values(store).flatMap(record => record.typeName === 'shape' && record.type === 'pdf' ? [record.props.assetId] : []))
  for (const record of Object.values(store)) {
-  if (record.typeName === 'asset' && isPdfAsset(record) && !ids.has(record.id)) delete store[record.id]
+  if (record.typeName === 'asset' && isFileAsset(record) && !ids.has(record.id)) delete store[record.id]
  }
 }

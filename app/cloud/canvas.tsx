@@ -9,7 +9,7 @@ import { CloudUpdateLog, type CloudSyncStatus } from './update-log'
 import { bindCloudStore, moveLegacyPdfsToBoard, validateCloudDocument } from './store-binding'
 import { CloudMaterials, type SharedMaterial } from './materials'
 import { uuidPattern } from './wire'
-import { isPdfAsset } from '../pdf-assets'
+import { isFileAsset } from '../pdf-assets'
 import { pdfShapeUtils } from '../pdf-shape'
 import { createBoardSchema } from '../pdf-schema.mjs'
 
@@ -150,7 +150,7 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
 export async function prepareCloudSnapshot(editor:Editor,roomId:string,snapshot:TLStoreSnapshot):Promise<TLStoreSnapshot>{
  const copy=structuredClone(snapshot)
  for(const record of Object.values(copy.store)){
-  if(record.typeName!=='asset'||(record.type!=='image'&&!isPdfAsset(record)))continue
+  if(record.typeName!=='asset'||(record.type!=='image'&&!isFileAsset(record)))continue
   const url=await editor.resolveAssetUrl(record.id,{shouldResolveToOriginal:true})
   if(!url)throw new Error('Не удалось найти файл на доске')
   const response=await fetch(url)

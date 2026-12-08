@@ -5,3 +5,4 @@ playwright-report/
 .env*.local
 .rooms/
 .cloud-test-users.json
+public/pdfjs/
