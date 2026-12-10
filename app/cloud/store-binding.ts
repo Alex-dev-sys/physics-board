@@ -1,6 +1,6 @@
 import * as Y from 'yjs'
 import { AssetRecordType, createShapeId, type TLRecord, type TLStore } from '@tldraw/tlschema'
-import { getIndexAbove } from '@tldraw/utils'
+import { getIndexAbove, isEqual } from '@tldraw/utils'
 import type { TLStoreSnapshot } from 'tldraw'
 import { createBoardSchema } from '../pdf-schema.mjs'
 import { createPdfAsset, pdfMimeType, pdfWidth } from '../pdf-assets'
@@ -94,6 +94,63 @@ export function validateCloudDocument(doc: Y.Doc, allowEmpty = false) {
  return records
 }
 
+/**
+ * Rebuild the document from its current records only. Yjs keeps a tombstone
+ * for every overwritten map value, so without this the checkpoint grows with
+ * every moved object until it exceeds the size limit.
+ */
+export function compactCloudDocument(doc: Y.Doc): Y.Doc {
+ const records = readCloudRecords(doc)
+ const compacted = new Y.Doc()
+ const base = compacted.getMap<TLRecord>('tl_base')
+ const materials = compacted.getMap('materials')
+ compacted.transact(() => {
+  for (const [id, record] of Object.entries(records)) base.set(id, record)
+  for (const [id, material] of doc.getMap('materials')) materials.set(id, material)
+ })
+ return compacted
+}
+
+export type CloudDiff = {
+ put: TLRecord[]
+ remove: TLRecord['id'][]
+ materials: [string, unknown][]
+ removedMaterials: string[]
+}
+
+/** Records and materials that differ between a local document and the last server state. */
+export function diffCloudDocuments(local: Y.Doc, server: Y.Doc): CloudDiff {
+ const mine = readCloudRecords(local), theirs = readCloudRecords(server)
+ const localMaterials = local.getMap('materials'), serverMaterials = server.getMap('materials')
+ return {
+  put: Object.values(mine).filter(record => !isEqual(record, theirs[record.id])),
+  remove: Object.keys(theirs).filter(id => !Object.hasOwn(mine, id)) as TLRecord['id'][],
+  materials: [...localMaterials].filter(([id, value]) => !isEqual(value, serverMaterials.get(id))),
+  removedMaterials: [...serverMaterials.keys()].filter(id => !localMaterials.has(id)),
+ }
+}
+
+export function isEmptyCloudDiff(diff: CloudDiff) {
+ return !diff.put.length && !diff.remove.length && !diff.materials.length && !diff.removedMaterials.length
+}
+
+/** Write a diff as whole records, replacing any field-level values for them. */
+export function applyCloudDiff(doc: Y.Doc, diff: CloudDiff) {
+ if (isEmptyCloudDiff(diff)) return
+ const { base, fields } = recordMaps(doc)
+ const materials = doc.getMap('materials')
+ const changed = new Set<string>([...diff.put.map(record => record.id), ...diff.remove])
+ doc.transact(() => {
+  for (const key of [...fields.keys()]) {
+   if (changed.has(key.split(delimiter, 1)[0])) fields.delete(key)
+  }
+  for (const record of diff.put) base.set(record.id, record)
+  for (const id of diff.remove) base.set(id, null)
+  for (const [id, value] of diff.materials) materials.set(id, value)
+  for (const id of diff.removedMaterials) materials.delete(id)
+ }, 'rebase')
+}
+
 export function moveLegacyPdfsToBoard(doc: Y.Doc, roomId: string) {
  const materials = doc.getMap('materials')
  const pdfs = [...materials.values()].filter((value): value is SharedMaterial => isSharedMaterial(value, roomId) && value.type === pdfMimeType)
@@ -139,11 +196,22 @@ function writeFields(fields: Y.Map<FieldValue>, before: TLRecord, after: TLRecor
  }
 }
 
-/** Bind collaborative document records while leaving session and presence local. */
-export function bindCloudStore(doc: Y.Doc, store: TLStore): () => void {
+/**
+ * Bind collaborative document records while leaving session and presence local.
+ * With `merge`, an already bound store keeps its camera, selection and undo
+ * history and only receives the records that differ.
+ */
+export function bindCloudStore(doc: Y.Doc, store: TLStore, { merge = false } = {}): () => void {
  const { legacy, base, fields } = recordMaps(doc)
  const storeSnapshot = validateCloudDocument(doc)
- store.loadStoreSnapshot({ store: storeSnapshot, schema: schema.serialize() })
+ if (merge) {
+  const stale = store.allRecords().filter(record => schema.types[record.typeName]?.scope === 'document' && !storeSnapshot[record.id])
+  store.mergeRemoteChanges(() => {
+   if (stale.length) store.remove(stale.map(record => record.id))
+   const changed = Object.values(storeSnapshot).filter(record => !isEqual(store.get(record.id), record))
+   if (changed.length) store.put(changed)
+  })
+ } else store.loadStoreSnapshot({ store: storeSnapshot, schema: schema.serialize() })
 
  const unsubscribe = store.listen(({ changes }) => {
   doc.transact(() => {
