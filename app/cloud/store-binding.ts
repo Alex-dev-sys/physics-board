@@ -2,7 +2,7 @@ import * as Y from 'yjs'
 import { AssetRecordType, createShapeId, type TLRecord, type TLStore } from '@tldraw/tlschema'
 import { getIndexAbove, isEqual } from '@tldraw/utils'
 import type { TLStoreSnapshot } from 'tldraw'
-import { createBoardSchema } from '../pdf-schema.mjs'
+import { boardShapeTypes, createBoardSchema } from '../pdf-schema.mjs'
 import { createPdfAsset, pdfMimeType, pdfWidth } from '../pdf-assets'
 import { isSharedMaterial, type SharedMaterial } from './material-data'
 
@@ -63,8 +63,17 @@ export function readCloudRecords(doc: Y.Doc): TLStoreSnapshot['store'] {
  return Object.fromEntries(records) as TLStoreSnapshot['store']
 }
 
+/**
+ * The board holds objects this version does not know, written by a newer
+ * version of the app. The local copy must be kept and the page reloaded.
+ */
+export class NewerBoardVersionError extends Error {
+ constructor() { super('Доска содержит объекты из новой версии приложения') }
+}
+
 export function validateCloudRecords(records: TLStoreSnapshot['store']) {
  for (const [id, record] of Object.entries(records)) {
+  if (record.typeName === 'shape' && typeof record.type === 'string' && !boardShapeTypes.has(record.type)) throw new NewerBoardVersionError()
   const type = Object.hasOwn(schema.types, record.typeName) && schema.types[record.typeName]
   if (!type || type.scope !== 'document' || !type.isId(id)) throw new Error('Invalid board record type')
   type.validate(record)

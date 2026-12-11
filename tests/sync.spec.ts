@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { openMaterials } from './board-helpers'
 
 test('two isolated clients synchronize edits and restore a room', async ({ browser }) => {
  const first=await browser.newContext(), second=await browser.newContext()
@@ -51,7 +52,7 @@ test('the board creates a local room without losing existing content', async ({ 
  const a=await first.newPage(), b=await second.newPage(), errors:string[]=[]
  for(const page of [a,b])page.on('pageerror',e=>errors.push(e.message))
  await a.goto('/board')
- await expect(a.getByRole('button',{name:'Пружина'})).toBeVisible()
+ await openMaterials(a)
  await a.getByRole('button',{name:'Пружина'}).click()
  const original=await a.locator('[data-shape-id]:visible').count()
  await a.getByRole('button',{name:'Локальная комната'}).click()
@@ -61,6 +62,7 @@ test('the board creates a local room without losing existing content', async ({ 
  await expect(b.getByRole('heading',{name:'Мои доски'})).toBeVisible()
  await b.evaluate(hash=>{location.hash=hash},new URL(a.url()).hash)
  await expect.poll(()=>b.locator('[data-shape-id]').count()).toBe(original)
+ await openMaterials(b)
  await b.getByRole('button',{name:'Резистор'}).click()
  await expect.poll(()=>a.locator('[data-shape-id]:visible').count()).toBeGreaterThan(original)
  await a.getByRole('button',{name:'На личную доску'}).click()
@@ -75,7 +77,7 @@ test('an image already on the personal board remains visible in the local room',
  const first=await browser.newContext(), second=await browser.newContext()
  const a=await first.newPage(), b=await second.newPage()
  await a.goto('/board')
- await expect(a.getByRole('button',{name:'Пружина'})).toBeVisible()
+ await expect(a.locator('.tl-canvas')).toBeVisible()
  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a4sAAAAASUVORK5CYII=','base64')
  await a.locator('input[type=file]').setInputFiles({name:'task.png',mimeType:'image/png',buffer:png})
  await a.locator('.media-footer').getByRole('button',{name:'На доску'}).click()

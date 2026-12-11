@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { openMaterials } from './board-helpers'
 
 test('an intentionally cleared personal board stays empty after reload',async({page})=>{
  await page.goto('/board')
@@ -12,6 +13,29 @@ test('an intentionally cleared personal board stays empty after reload',async({p
  await page.reload()
  await expect(page.locator('.tl-canvas')).toBeVisible()
  await expect(shapes).toHaveCount(0)
+ await openMaterials(page)
  await page.getByRole('button',{name:'Пружина'}).click()
  await expect.poll(()=>shapes.count()).toBeGreaterThan(0)
+})
+
+test('a stroke and text typed right before leaving are on the board when it opens again', async ({ page }) => {
+ await page.goto('/board')
+ const shapes = page.locator('[data-shape-id]:visible')
+ await expect.poll(() => shapes.count()).toBeGreaterThanOrEqual(10)
+ const before = await shapes.count()
+ await page.getByRole('button', { name: 'Карандаш' }).click()
+ await page.mouse.move(420, 700)
+ await page.mouse.down()
+ await page.mouse.move(700, 760, { steps: 20 })
+ await page.mouse.up()
+ await page.getByRole('button', { name: 'Текст' }).click()
+ await page.mouse.click(760, 820)
+ await expect(page.locator('[contenteditable="true"]')).toBeFocused()
+ await page.keyboard.type('Сила трения')
+ // Leave while the text is still being edited.
+ await page.getByRole('link', { name: 'Мои доски' }).click()
+ await expect(page.getByRole('heading', { name: 'Мои доски' })).toBeVisible()
+ await page.getByRole('link', { name: /Доска по физике/ }).click()
+ await expect.poll(() => shapes.count()).toBe(before + 2)
+ await expect(page.locator('[data-shape-type=text]', { hasText: 'Сила трения' })).toBeVisible()
 })

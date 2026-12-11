@@ -1,14 +1,55 @@
 import type { RealtimeChannel, SupabaseClient } from '@supabase/supabase-js'
-import { InstancePresenceRecordType, type TLInstancePresence } from 'tldraw'
+import { isEqual } from '@tldraw/utils'
+import { InstancePresenceRecordType, type TLInstancePresence, type TLRecord } from 'tldraw'
 import * as Y from 'yjs'
 import { CloudSyncRequestError, publishCloudUpdate } from './publish'
+import { readSide, rebasedDocument } from './rebase'
 import { decodeUpdate, encodeUpdate, unsavedUpdate, uuidPattern } from './wire'
 
-export type CloudSyncStatus = 'connecting' | 'syncing' | 'saved' | 'offline' | 'error'
+/**
+ * offline: waiting for the network, edits are kept on this device.
+ * denied: the room refused this browser (sign-in expired or access removed).
+ * too-large: the board exceeds the cloud size limit.
+ * invalid: the server rejected the data as malformed.
+ */
+export type CloudSyncStatus = 'connecting' | 'syncing' | 'saved' | 'offline' | 'denied' | 'too-large' | 'invalid'
+export type CloudProblem = Extract<CloudSyncStatus, 'offline' | 'denied' | 'too-large' | 'invalid'>
+
+export function problemFor(error: unknown): CloudProblem {
+ const status = error instanceof CloudSyncRequestError ? error.status : 0
+ return status === 401 || status === 403 ? 'denied' : status === 413 ? 'too-large' : status === 422 ? 'invalid' : 'offline'
+}
+
+/** Thrown by flush() so callers can tell why the last edits are not in the cloud. */
+export class CloudFlushError extends Error {
+ constructor(readonly problem: CloudProblem) {
+  super('Изменения ещё не сохранены в облаке')
+ }
+}
 const remoteOrigin = Symbol('cloud-remote')
 
+/**
+ * The server rebuilt the board into a new generation. doc is the new working
+ * document with this browser's merged edits, base is the new server state.
+ * conflicts are this browser's versions of records where the server won.
+ */
+export type GenerationSwitch = { doc: Y.Doc; base: Y.Doc; generation: number; conflicts: TLRecord[]; previous: Y.Doc; previousBase: Y.Doc }
+export type GenerationOptions = {
+ /** The generation of the local copy, or null when it is not known yet. */
+ generation?: number | null
+ /** The last server state this browser confirmed, kept between visits. */
+ base?: Y.Doc
+ /** Write pending editor changes into the working document. */
+ flush?: () => void
+ /** First server generation seen by a copy that did not know one. */
+ adopt?: (generation: number) => void
+ /** Called synchronously: bind the editor and materials to change.doc. */
+ switch?: (change: GenerationSwitch) => void
+}
+
 export class CloudUpdateLog {
- private readonly serverDoc = new Y.Doc()
+ private serverDoc: Y.Doc
+ private generation: number | null
  private readonly presenceKey = crypto.randomUUID()
  private readonly peers = new Map<string, TLInstancePresence>()
  private channel: RealtimeChannel | null = null
@@ -19,7 +60,9 @@ export class CloudUpdateLog {
  private localVersion = 0
  private confirmedVersion = -1
  private rejectedVersion: number | null = null
- private authorized = false
+ private rejectedStatus: CloudProblem = 'invalid'
+ private lastProblem: CloudProblem = 'offline'
+ private checkAccessAt = 0
  private closed = false
  private running: Promise<void> | null = null
  private pollTimer: ReturnType<typeof setInterval> | null = null
@@ -30,12 +73,18 @@ export class CloudUpdateLog {
  constructor(
   private readonly client: SupabaseClient,
   private readonly room: string,
-  private readonly doc: Y.Doc,
+  private doc: Y.Doc,
   private readonly authorize: () => Promise<void>,
   private readonly onStatus: (status: CloudSyncStatus) => void,
   private readonly onCheckpoint: (update: Uint8Array, origin: symbol) => void,
   private readonly onPeers: (peers: TLInstancePresence[]) => void,
- ) {}
+  private readonly options: GenerationOptions = {},
+ ) {
+  this.serverDoc = options.base ?? new Y.Doc()
+  this.generation = options.generation ?? null
+ }
+
+ get currentGeneration() { return this.generation }
 
  private readonly onUpdate = (_bytes: Uint8Array, origin: unknown) => {
   if (this.closed || origin === remoteOrigin) return
@@ -55,11 +104,28 @@ export class CloudUpdateLog {
   this.refresh()
  }
 
+ /** Send pending edits now and wait until the server confirms them. */
  async flush() {
+  this.options.flush?.()
   const target = this.localVersion
-  await this.run()
-  if (this.confirmedVersion < target) await this.run()
-  if (this.confirmedVersion < target) throw new Error('Изменения ещё не сохранены в облаке')
+  if (this.timer) {
+   clearTimeout(this.timer)
+   this.timer = null
+  }
+  for (let attempt = 0; attempt < 2 && this.confirmedVersion < target; attempt++) {
+   try {
+    await this.run()
+   } catch (error) {
+    this.lastProblem = problemFor(error)
+   }
+  }
+  if (this.confirmedVersion < target) {
+   throw new CloudFlushError(this.rejectedVersion === this.localVersion ? this.rejectedStatus : this.lastProblem)
+  }
+ }
+
+ get hasUnconfirmedEdits() {
+  return this.confirmedVersion < this.localVersion
  }
 
  private schedule() {
@@ -76,22 +142,62 @@ export class CloudUpdateLog {
  }
 
  private async pull() {
-  const { data, error } = await this.client.from('board_checkpoints').select('revision,payload')
+  const { data, error } = await this.client.from('board_checkpoints').select('revision,generation,payload')
    .eq('room_id', this.room).gt('revision', this.revision).maybeSingle()
   if (error) throw error
   if (this.closed || !data) return
   const bytes = decodeUpdate(data.payload)
+  const generation = Number(data.generation ?? 1)
+  if (this.generation !== null && generation !== this.generation) {
+   this.switchGeneration(bytes, generation)
+   this.revision = Number(data.revision)
+   return
+  }
+  if (this.generation === null) {
+   this.generation = generation
+   this.options.adopt?.(generation)
+  }
   Y.applyUpdate(this.serverDoc, bytes, remoteOrigin)
   this.onCheckpoint(bytes, remoteOrigin)
   this.revision = Number(data.revision)
  }
 
+ /**
+  * Move this browser's edits onto the rebuilt document. Old operations are
+  * never applied to the new history, so deleted objects cannot come back.
+  */
+ private switchGeneration(bytes: Uint8Array, generation: number) {
+  this.options.flush?.()
+  const mine = readSide(this.doc)
+  // Without a confirmed base every local difference is uncertain: the server
+  // version is kept and the local one is offered for recovery.
+  const known = Object.keys(readSide(this.serverDoc).records).length > 0
+  const rebased = rebasedDocument(bytes, known ? readSide(this.serverDoc) : mine, mine)
+  const base = new Y.Doc()
+  Y.applyUpdate(base, bytes, remoteOrigin)
+  const conflicts = known ? rebased.conflicts : Object.values(mine.records).filter(record => !isEqual(record, readSide(base).records[record.id]))
+  const previous = this.doc, previousBase = this.serverDoc
+  previous.off('update', this.onUpdate)
+  this.doc = rebased.doc
+  this.serverDoc = base
+  this.generation = generation
+  this.upload = null
+  this.rejectedVersion = null
+  rebased.doc.on('update', this.onUpdate)
+  if (rebased.changed) this.localVersion++
+  if (this.options.switch) this.options.switch({ doc: rebased.doc, base, generation, conflicts, previous, previousBase })
+  else {
+   previous.destroy()
+   previousBase.destroy()
+  }
+ }
+
  private async sync() {
   try {
-   if (!this.authorized) {
+   if (Date.now() >= this.checkAccessAt) {
     await this.authorize()
     if (this.closed) return
-    this.authorized = true
+    this.checkAccessAt = Date.now() + 4500
    }
    if (!this.channel) this.connectPresence()
    await this.pull()
@@ -105,7 +211,7 @@ export class CloudUpdateLog {
 
    const version = this.localVersion
    if (this.rejectedVersion === version) {
-    this.onStatus('error')
+    this.onStatus(this.rejectedStatus)
     return
    }
    const bytes = unsavedUpdate(this.doc, this.serverDoc)
@@ -115,10 +221,19 @@ export class CloudUpdateLog {
     if (this.upload?.payload !== payload) this.upload = { payload, id: crypto.randomUUID() }
     let revision: number
     try {
-     revision = await publishCloudUpdate(this.client, this.room, payload, this.upload.id)
+     revision = await publishCloudUpdate(this.client, this.room, payload, this.upload.id, false, undefined, this.generation ?? undefined)
     } catch (error) {
+     if (error instanceof CloudSyncRequestError && error.status === 409 && error.generation) {
+      // The board was rebuilt meanwhile: merge onto the new document, then send again.
+      this.upload = null
+      await this.pull()
+      if (this.closed) return
+      this.schedule()
+      return
+     }
      if (error instanceof CloudSyncRequestError && [413, 422].includes(error.status)) {
       this.rejectedVersion = version
+      this.rejectedStatus = problemFor(error)
       this.upload = null
      }
      throw error
@@ -136,9 +251,18 @@ export class CloudUpdateLog {
    else this.schedule()
   } catch (error) {
    if (!this.closed) {
-    const status = error instanceof CloudSyncRequestError && error.status
-    if (status === 401 || status === 403) this.authorized = false
-    this.onStatus(status === 403 || status === 413 || status === 422 ? 'error' : 'offline')
+    const problem = problemFor(error)
+    if (problem === 'denied') {
+     this.checkAccessAt = 0
+     const channel = this.channel
+     this.channel = null
+     this.connected = false
+     this.peers.clear()
+     this.onPeers([])
+     if (channel) void this.client.removeChannel(channel).catch(() => {})
+    }
+    this.lastProblem = problem
+    this.onStatus(problem)
    }
    throw error
   }
@@ -159,7 +283,7 @@ export class CloudUpdateLog {
     this.schedulePresence()
    })
    .subscribe(status => {
-    if (this.closed) return
+    if (this.closed || channel !== this.channel) return
     this.connected = status === 'SUBSCRIBED'
     this.tracked = false
     if (this.connected) {

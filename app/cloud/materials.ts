@@ -9,7 +9,7 @@ export type { SharedMaterial } from './material-data'
 /** Shared metadata only; files stay in the room's private Storage folder. */
 export class CloudMaterials {
  private readonly materials:Y.Map<SharedMaterial>
- constructor(private readonly doc:Y.Doc,private readonly roomId:string,private readonly client:SupabaseClient,private readonly log:CloudUpdateLog){this.materials=doc.getMap('materials')}
+ constructor(private readonly doc:Y.Doc,private readonly roomId:string,private readonly client:SupabaseClient,private readonly log:CloudUpdateLog,private readonly persistLocal:()=>Promise<void>=async()=>{}){this.materials=doc.getMap('materials')}
  watch(callback:(items:SharedMaterial[])=>void):()=>void {
   const emit=()=>callback(Array.from(this.materials.values()).filter(value=>isSharedMaterial(value,this.roomId)))
   this.materials.observe(emit);emit();return()=>this.materials.unobserve(emit)
@@ -25,5 +25,9 @@ export class CloudMaterials {
  close(id:string){this.doc.transact(()=>this.materials.delete(id),'material')}
  resolve(path:string){return getRoomMaterialUrl(this.roomId,path,this.client)}
  async discard(path:string){await this.client.storage.from('board-materials').remove([path])}
+ /** Wait until the server confirms every edit made so far. */
  flush(){return this.log.flush()}
+ /** Wait until every edit made so far is written to this browser's copy of the room. */
+ saveLocally(){return this.persistLocal()}
+ get hasUnconfirmedEdits(){return this.log.hasUnconfirmedEdits}
 }

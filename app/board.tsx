@@ -1,9 +1,10 @@
 'use client'
 import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import { Tldraw, Editor, createShapesForAssets, DEFAULT_MAX_ASSET_SIZE, DefaultColorStyle, DefaultDashStyle, DefaultSizeStyle, GeoShapeGeoStyle, react as reactToState, toRichText, useEditor, useValue, type TLGridProps } from 'tldraw'
-import { addFileToBoard, pdfShapeUtils } from './pdf-shape'
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { Tldraw, Editor, createShapesForAssets, DEFAULT_MAX_ASSET_SIZE, react as reactToState, useEditor, useValue, type TLGridProps, type TLRecord } from 'tldraw'
+import { addFileToBoard } from './pdf-shape'
+import { boardShapeUtils } from './board-shapes'
 import { isBoardFile, isFileAsset, isPdfFile, removeUnusedPdfAssets } from './pdf-assets'
 import { PixelEraser } from './pixel-eraser'
 import { insertPhysicsPreset, type Preset } from './physics-presets'
@@ -11,20 +12,28 @@ import { SyncCanvas, createLocalRoom } from './sync-canvas'
 import { CloudCanvas, prepareCloudSnapshot } from './cloud/canvas'
 import { createCloudRoom, initializeCloudRoom } from './cloud/rooms'
 import { materialTypes } from './cloud/material-data'
-import type { CloudSyncStatus } from './cloud/update-log'
+import { CloudFlushError, type CloudProblem, type CloudSyncStatus } from './cloud/update-log'
+import { failedCards, pendingUploads, settleUploads, subscribeUploads, trackUpload, type PendingUpload } from './pending-uploads'
+import { personalPersistenceKey, savePersonalCopy } from './personal-copy'
 import type { CloudMaterials, SharedMaterial } from './cloud/materials'
-import { defaultBoard, defaultBoardId, editorPath, markBoardOpened, readBoard, readProfileName, roomToken, sharedBoardTitle, type WorkspaceBoard } from './workspace-data'
+import { boardHref, defaultBoard, defaultBoardId, editorPath, markBoardOpened, readBoard, readProfileName, roomToken, sharedBoardTitle, type WorkspaceBoard } from './workspace-data'
 import { watchPersonalBoard } from './personal-board-persistence'
-import { ArrowDownLeft, ArrowLeft, ArrowRight, ArrowUpRight, Check, ChevronLeft, ChevronRight, Circle, Download, Eraser, FileText, Grid2X2, Hand, Highlighter, Image as ImageIcon, Link2, LockKeyhole, Minus, MoreHorizontal, MousePointer2, MoveUpRight, PanelRightClose, Paperclip, Pen, Pin, PinOff, Plus, Redo2, Search, Settings2, Shapes, Sparkles, Square, Trash2, Type, Undo2, Upload, Users, X, ZoomIn, ZoomOut } from 'lucide-react'
+import { ArrowLeft, Eye, FileDown, History, Link2, Minus, Plus, Redo2, Undo2, Upload, Users } from 'lucide-react'
+import { ExportDialog } from './board-ui/export-dialog'
+import { OwnerShareDialog } from './board-ui/owner-share'
+import { VersionsDialog } from './board-ui/versions-dialog'
+import { TeacherCamera, type FollowState } from './cloud/camera-follow'
+import type { CloudRole } from './cloud/rooms'
+import { getCloudClient } from './cloud/client'
 
-type Media = { id:string; scope?:string; name:string; url:string; type:string; minimized:boolean; pinned?:boolean; x:number; y:number; shared?:boolean; path?:string; refreshAt?:number; upload?:'uploading'|'failed' }
-const tools = [
-  {id:'select', label:'Выбор', icon:MousePointer2, key:'V'}, {id:'hand', label:'Перемещение', icon:Hand, key:'H'},
-  {id:'draw', label:'Карандаш', icon:Pen, key:'P'}, {id:'highlight', label:'Маркер', icon:Highlighter, key:'B'},
-  {id:'eraser', label:'Ластик', icon:Eraser, key:'E'}, {id:'arrow', label:'Стрелка', icon:MoveUpRight, key:'A'},
-  {id:'geo', label:'Фигуры', icon:Square, key:'R'}, {id:'text', label:'Текст', icon:Type, key:'T'},
-]
-const colors = [{id:'black',hex:'#f1f2f4'},{id:'grey',hex:'#8e9aa9'},{id:'red',hex:'#f17c83'},{id:'orange',hex:'#efb46d'},{id:'yellow',hex:'#e7d580'},{id:'green',hex:'#84c7aa'},{id:'blue',hex:'#8aaaf4'},{id:'violet',hex:'#bd9df2'}] as const
+const roleLabels: Record<CloudRole, string> = { owner: 'Вы ведёте занятие', editor: 'Редактирование', viewer: 'Просмотр' }
+import { BoardToolbar, toolsWithMenu, type BoardSettings } from './board-ui/toolbar'
+import { MaterialsPanel, initialPanelOpen, rememberPanel, widePanelQuery } from './board-ui/materials-panel'
+import { MediaWindows, type Media } from './board-ui/media-windows'
+import { ConflictDialog, LeaveDialog, ShareDialog, type LeaveState, type LeaveTarget } from './board-ui/dialogs'
+import { fitToFreeArea, freeAreaCenter } from './board-ui/free-area'
+import { demoBoardShapes } from './demo-board'
+import { PhysicsEditors, createPhysicsObject, type PhysicsKind } from './physics/editors'
 function NotebookGrid({x,y,z,size}:TLGridProps){
  const id=useId().replace(/:/g,''), editor=useEditor()
  return <svg className="tl-grid" aria-hidden="true"><defs>{editor.options.gridSteps.map(({min,mid,step})=>{const spacing=step*size*z;const opacity=z<mid?Math.max(0,Math.min(1,(z-min)/(mid-min))):1;const major=spacing*5;return <g key={step}><pattern id={`${id}-${step}`} x={x*z} y={y*z} width={spacing} height={spacing} patternUnits="userSpaceOnUse"><path d={`M ${spacing} 0 H 0 V ${spacing}`} fill="none" stroke="var(--tl-color-grid)" strokeWidth="1" opacity={opacity}/></pattern><pattern id={`${id}-major-${step}`} x={x*z} y={y*z} width={major} height={major} patternUnits="userSpaceOnUse"><path d={`M ${major} 0 H 0 V ${major}`} fill="none" stroke="var(--tl-color-grid)" strokeWidth="1.8" opacity={opacity}/></pattern></g>})}</defs>{editor.options.gridSteps.map(({step})=><rect key={step} width="100%" height="100%" fill={`url(#${id}-${step})`}/>)}<g className="graph-grid-major">{editor.options.gridSteps.map(({step})=><rect key={step} width="100%" height="100%" fill={`url(#${id}-major-${step})`}/>)}</g></svg>
@@ -36,6 +45,7 @@ function BoardBackground(){
  return <><div className="tl-background"/><NotebookGrid {...camera} size={size}/></>
 }
 const canvasComponents={Background:BoardBackground,Grid:null}
+const noUploads:PendingUpload[]=[]
 export default function BoardRoute(){
  const boardId = useSearchParams().get('id') ?? defaultBoardId
  const board = readBoard(boardId)
@@ -57,16 +67,29 @@ export default function BoardRoute(){
 
 function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
  const router = useRouter()
- const persistenceKey = personalBoard.id === defaultBoardId ? 'physics-board-v1' : `physics-board-v1-${personalBoard.id}`
- const [editor,setEditor]=useState<Editor|null>(null), [active,setActive]=useState('select'), [color,setColor]=useState('black'), [background,setBackground]=useState('dark'), [menu,setMenu]=useState<string|null>(null), [size,setSize]=useState('m'), [grid,setGrid]=useState(true), [panel,setPanel]=useState(true), [media,setMedia]=useState<Media[]>([]), [dragging,setDragging]=useState(false), [notice,setNotice]=useState(''), [creatingRoom,setCreatingRoom]=useState(false)
+ const persistenceKey = personalPersistenceKey(personalBoard.id)
+ const [editor,setEditor]=useState<Editor|null>(null), [active,setActive]=useState('select'), [background,setBackground]=useState('dark'), [menu,setMenu]=useState<string|null>(null), [grid,setGrid]=useState(true), [panel,setPanel]=useState(initialPanelOpen), [media,setMedia]=useState<Media[]>([]), [dragging,setDragging]=useState(false), [notice,setNotice]=useState(''), [creatingRoom,setCreatingRoom]=useState(false)
  const [room,setRoom]=useState(()=>process.env.NODE_ENV === 'development' ? roomToken(location.hash, 'room') : null)
  const [cloudToken,setCloudToken]=useState(()=>roomToken(location.hash)), [cloudStatus,setCloudStatus]=useState<CloudSyncStatus|'loading'|'failed'>('loading'), [shareOpen,setShareOpen]=useState(false)
+ const [exportOpen,setExportOpen]=useState(false), closeExport=useCallback(()=>setExportOpen(false),[])
+ const [historyOpen,setHistoryOpen]=useState(false)
+ const [conflicts,setConflicts]=useState<TLRecord[]|null>(null)
+ const [cloudAccess,setCloudAccess]=useState<{room:string;role:CloudRole}|null>(null), [follow,setFollow]=useState<FollowState>({available:false,following:false})
+ const teacherCamera=useRef<TeacherCamera|null>(null)
+ // A viewer of a cloud room sees the board and moves its own camera, nothing else.
+ const readonly=!!cloudToken&&(!cloudAccess||cloudAccess.role==='viewer')
  const [cloudTitle,setCloudTitle]=useState(()=>cloudToken ? readBoard(cloudToken)?.title ?? sharedBoardTitle : sharedBoardTitle)
  const [snapToGrid,setSnapToGrid]=useState(true),[gridStyle,setGridStyle]=useState<'notebook'|'graph'>('notebook'),[eraserMode,setEraserMode]=useState<'stroke'|'partial'>('stroke'),[licenseBlocked,setLicenseBlocked]=useState(false)
- const [dashStyle,setDashStyle]=useState<'draw'|'solid'|'dashed'>('draw')
  const personalEditor=useRef<Editor|null>(null)
  const personalPersistence=useRef<ReturnType<typeof watchPersonalBoard> | null>(null)
- const leavingForWorkspace=useRef(false)
+ const leavingBoard=useRef(false)
+ const [leaving,setLeaving]=useState<LeaveState|null>(null)
+ const [copying,setCopying]=useState(false)
+ const allUploads=useSyncExternalStore(subscribeUploads,()=>pendingUploads(),()=>noUploads)
+ const boardScope=cloudToken??room??persistenceKey
+ const boardUploads=allUploads.filter(upload=>upload.scope===boardScope)
+ const failedFiles=useValue('failed board files',()=>failedCards(editor),[editor])
+ const hasFailedFiles=failedFiles.length>0||media.some(item=>item.scope===boardScope&&item.upload==='failed')
  const canvasContainer=useRef<HTMLDivElement>(null)
  const retryMissingMaterials=useRef<(()=>void)|null>(null)
  const previousMediaUrls=useRef(new Set<string>())
@@ -122,6 +145,7 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
   if(!editor)return
   const onKeyDown=(event:KeyboardEvent)=>{
    if(event.repeat||event.ctrlKey||event.metaKey||event.altKey||event.shiftKey||shareOpen||creatingRoom||licenseBlocked||editor.getEditingShapeId())return
+   if(readonly&&!['v','h'].includes(event.key.toLowerCase()))return
    const target=event.target
    if(target instanceof HTMLElement&&(target.isContentEditable||target.closest('input,textarea,select,[contenteditable="true"],[role="textbox"],[role="dialog"]')))return
    const shortcuts:Record<string,string>={v:'select',h:'hand',p:'draw',b:'highlight',e:'eraser',a:'arrow',r:'geo',t:'text'}
@@ -133,7 +157,23 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
   }
   window.addEventListener('keydown',onKeyDown,true)
   return()=>window.removeEventListener('keydown',onKeyDown,true)
- },[editor,eraserMode,shareOpen,creatingRoom,licenseBlocked])
+ },[editor,eraserMode,shareOpen,creatingRoom,licenseBlocked,readonly])
+ useEffect(()=>{
+  if(!editor)return
+  editor.updateInstanceState({isReadonly:readonly})
+  if(readonly){editor.setCurrentTool('select');editor.selectNone();setMenu(null);setActive('select')}
+ },[editor,readonly])
+ useEffect(()=>{
+  setCloudAccess(null)
+  setFollow({available:false,following:false})
+ },[cloudToken])
+ useEffect(()=>{
+  if(!editor||!cloudToken||!cloudAccess){setFollow({available:false,following:false});return}
+  const camera=new TeacherCamera(getCloudClient(),cloudAccess.room,editor,cloudAccess.role==='owner',setFollow)
+  teacherCamera.current=camera
+  camera.start()
+  return()=>{camera.stop();teacherCamera.current=null}
+ },[editor,cloudToken,cloudAccess])
  useEffect(()=>{if(!notice)return; const timer=setTimeout(()=>setNotice(''),2500);return()=>clearTimeout(timer)},[notice])
  const mount=useCallback((ed:Editor)=>{
   if(!ed.root.children?.['pixel-eraser'])ed.root.addChild(PixelEraser)
@@ -141,6 +181,8 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
   const profileName=readProfileName()
   if(profileName)ed.user.updateUserPreferences({name:profileName})
   setEditor(ed)
+  // Tests reach the editor the same way as on the development pages.
+  if(process.env.NODE_ENV==='development')(window as unknown as {testEditor:Editor}).testEditor=ed
   if(new URLSearchParams(location.search).has('pdf'))ed.navigateToDeepLink({param:'pdf'})
  },[])
  const mountPersonal=useCallback((ed:Editor)=>{
@@ -153,19 +195,11 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
   const shouldSeed=isDefault&&localStorage.getItem('physics-board-initialized-v1')!=='1'&&ed.getCurrentPageShapes().length===0
   if(isDefault)localStorage.setItem('physics-board-initialized-v1','1')
   if(shouldSeed){
-    ed.createShapes([
-      {type:'text',x:170,y:130,props:{richText:toRichText('Движение по наклонной плоскости'),size:'l',color:'black'}},
-      {type:'text',x:172,y:190,props:{richText:toRichText('Разложим силы, действующие на тело'),size:'m',color:'grey'}},
-      {type:'geo',x:250,y:310,rotation:0,props:{geo:'triangle',w:330,h:210,color:'grey',dash:'solid',fill:'none'}},
-      {type:'geo',x:400,y:300,rotation:-0.55,props:{geo:'rectangle',w:85,h:70,color:'blue',dash:'solid',fill:'semi'}},
-      {type:'arrow',x:440,y:325,props:{start:{x:0,y:0},end:{x:0,y:140},color:'red',size:'m'}},
-      {type:'arrow',x:440,y:325,props:{start:{x:0,y:0},end:{x:75,y:-105},color:'green',size:'m'}},
-      {type:'text',x:455,y:450,props:{richText:toRichText('mg'),color:'red',size:'m'}},
-      {type:'text',x:515,y:215,props:{richText:toRichText('N'),color:'green',size:'m'}},
-      {type:'text',x:260,y:545,props:{richText:toRichText('α'),color:'yellow',size:'l'}},
-      {type:'text',x:650,y:310,props:{richText:toRichText('ΣF = ma\n\nN = mg cos α\n\nFₓ = mg sin α'),color:'black',size:'l'}}
-    ]); ed.zoomToFit({animation:{duration:0}})
-   }
+   ed.createShapes(demoBoardShapes())
+   ed.selectNone()
+   // Fit once the controls drawn over the canvas have their final size.
+   requestAnimationFrame(()=>{if(!ed.isDisposed)fitToFreeArea(ed,{animate:false})})
+  }
   return ()=>{
    persistence.dispose()
    if(personalEditor.current===ed){
@@ -174,8 +208,16 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
    }
   }
  },[mount,persistenceKey,personalBoard])
- const choose=(id:string)=>{setActive(id);editor?.setCurrentTool(id==='eraser'&&eraserMode==='partial'?'pixel-eraser':id);setMenu(['draw','highlight','eraser','arrow','geo','text'].includes(id)?id:null)}
+ const choose=(id:string)=>{setActive(id);editor?.setCurrentTool(id==='eraser'&&eraserMode==='partial'?'pixel-eraser':id);setMenu(toolsWithMenu.includes(id)?id:null)}
+ const setPanelOpen=(open:boolean)=>{setPanel(open);rememberPanel(open)}
+ const insertPhysics=(kind:PhysicsKind)=>{
+  if(!editor)return
+  setMenu(null)
+  createPhysicsObject(editor,kind,freeAreaCenter(editor))
+  if(kind!=='formula'){setActive('select');setNotice('Объект добавлен на доску')}
+ }
  const addFiles=(files:FileList|File[], drop?:{x:number;y:number})=>{
+  if(readonly){setNotice('В режиме просмотра нельзя добавлять файлы');return}
   const all=Array.from(files)
   // Images open in windows when the room can share them; every other file is a card on the board.
   const pictures=all.filter(file=>!isPdfFile(file)&&(cloudToken?materialTypes.has(file.type):file.type.startsWith('image/')))
@@ -184,10 +226,8 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
   if(boardFiles.length){
    if(!editor||editor.isDisposed)setNotice('Доска ещё загружается')
    else {
-    const bounds=editor.getViewportScreenBounds()
-    const panelWidth=panel && bounds.w>650 ? (bounds.w>900 ? 296 : 249) : 0
-    const center=editor.screenToPage(drop??{x:bounds.x+(bounds.w-panelWidth)/2,y:bounds.center.y+24})
-    boardFiles.forEach((file,index)=>{void addFileToBoard(editor,file,{x:center.x+index*24,y:center.y+index*24}).catch(error=>setNotice(error.message))})
+    const center=drop?editor.screenToPage(drop):freeAreaCenter(editor)
+    boardFiles.forEach((file,index)=>{void addFileToBoard(editor,file,{x:center.x+index*24,y:center.y+index*24},boardScope).catch(error=>setNotice(error.message))})
     setMenu(null)
    }
   }
@@ -206,6 +246,11 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
  const focusMedia=(id:string)=>setMedia(current=>{const index=current.findIndex(item=>item.id===id);if(index<0||index===current.length-1)return current;const next=current.slice();const [item]=next.splice(index,1);next.push(item);return next})
  const publishMaterial=async(api:CloudMaterials,id:string,file:File)=>{
   if(materialApi.current!==api||cancelledMaterials.current.has(id))return
+  const work=sendMaterial(api,id,file)
+  if(cloudToken)trackUpload({id,name:file.name,scope:cloudToken},work)
+  await work
+ }
+ const sendMaterial=async(api:CloudMaterials,id:string,file:File)=>{
   patch(id,{upload:'uploading'})
   let path:string|undefined
   try{
@@ -243,7 +288,7 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
     .finally(()=>loadingMaterials.current.delete(item.id))
   }
  }
- const closeMedia=(id:string)=>{cancelledMaterials.current.add(id);materialApi.current?.close(id);setMedia(current=>current.filter(item=>item.id!==id))}
+ const closeMedia=(id:string)=>{cancelledMaterials.current.add(id);if(!readonly)materialApi.current?.close(id);setMedia(current=>current.filter(item=>item.id!==id))}
  const retryMaterial=async(item:Media)=>{
   const api=materialApi.current
   if(!api)return
@@ -259,35 +304,22 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
    throw new Error('Не удалось загрузить «'+item.name+'»')
   }
  }
- const move=(event:React.PointerEvent<HTMLDivElement>,id:string)=>{
-  if(event.button!==0||(event.target as Element).closest('button'))return
-  const header=event.currentTarget
-  const bounds=header.parentElement!.getBoundingClientRect()
-  const startX=event.clientX,startY=event.clientY
-  const pointer=event.pointerId
-  header.setPointerCapture(pointer)
-  const onMove=(next:PointerEvent)=>{
-   if(next.pointerId!==pointer)return
-   patch(id,{x:Math.max(0,Math.min(window.innerWidth-bounds.width,bounds.left+next.clientX-startX)),
-    y:Math.max(0,Math.min(window.innerHeight-bounds.height,bounds.top+next.clientY-startY))})
-  }
-  const end=()=>{
-   header.removeEventListener('pointermove',onMove)
-   header.removeEventListener('lostpointercapture',end)
-  }
-  header.addEventListener('pointermove',onMove)
-  header.addEventListener('lostpointercapture',end)
+ const settings:BoardSettings={
+  background,setBackground:value=>{setBackground(value);localStorage.setItem('physics-board-background',value)},
+  grid,setGrid:visible=>{setGrid(visible);localStorage.setItem('physics-board-grid',String(visible))},
+  gridStyle,setGridStyle:value=>{setGridStyle(value);localStorage.setItem('physics-board-grid-style',value)},
+  snap:snapToGrid,setSnap:on=>{editor?.updateInstanceState({isGridMode:on});setSnapToGrid(on);localStorage.setItem('physics-board-grid-snap',String(on))},
+  eraserMode,setEraserMode,
  }
- const toggleGrid=()=>{setGrid(!grid);localStorage.setItem('physics-board-grid',String(!grid))}
- const toggleSnap=()=>{const next=!snapToGrid;editor?.updateInstanceState({isGridMode:next});setSnapToGrid(next);localStorage.setItem('physics-board-grid-snap',String(next))}
  const insertImage=async(blob:Blob)=>{
   if(!editor)throw new Error('Доска ещё загружается')
+  if(readonly)throw new Error('В режиме просмотра нельзя менять доску')
   if(blob.size>DEFAULT_MAX_ASSET_SIZE)throw new Error('Изображение слишком большое')
   const type=blob.type||'image/png'
   const file=new File([blob],type==='image/webp'?'material.webp':type==='image/jpeg'?'material.jpg':'material.png',{type})
   const asset=await editor.getAssetForExternalContent({type:'file',file})
   if(!asset||asset.type!=='image'||!asset.props.src||editor.isDisposed)throw new Error('Не удалось загрузить изображение')
-  const ids=await createShapesForAssets(editor,[asset],editor.getViewportPageBounds().center)
+  const ids=await createShapesForAssets(editor,[asset],freeAreaCenter(editor))
   if(!ids.some(id=>editor.getShape(id)))throw new Error('Не удалось вставить изображение')
   setNotice('Добавлено на доску')
  }
@@ -303,7 +335,14 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
   }catch{/* The editor can insert the original if it meets its file limit. */}
   await insertImage(image)
  }
- const stamp=(kind:Preset)=>{if(!editor)return;insertPhysicsPreset(editor,kind);setActive('select');setMenu(null);setNotice('Объект добавлен на доску')}
+ const stamp=(kind:Preset)=>{
+  if(readonly)return
+  if(!editor)return
+  insertPhysicsPreset(editor,kind,freeAreaCenter(editor))
+  setActive('select');setMenu(null);setNotice('Объект добавлен на доску')
+  // On a narrow screen the panel covers the board; close it to show the new object.
+  if(!matchMedia(widePanelQuery).matches)setPanel(false)
+ }
  const shareLocalRoom=async()=>{if(!editor||creatingRoom)return;setCreatingRoom(true);try{const token=room||await createLocalRoom(editor);const hash='#room='+token;const link=location.origin+editorPath+hash;if(!room){history.replaceState(null,'',location.pathname+location.search+hash);setEditor(null);setRoom(token)}try{await navigator.clipboard.writeText(link);setNotice('Ссылка скопирована. Комната работает только на этом компьютере.')}catch{setNotice('Комната открыта. Скопируйте адрес из строки браузера.')}}catch(error){setNotice(error instanceof Error?error.message:'Не удалось создать локальную комнату')}finally{setCreatingRoom(false)}}
  const leaveRoom=()=>{
   history.replaceState(null,'',location.pathname+location.search)
@@ -321,8 +360,10 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
   setNotice('Открыта личная доска')
  }
  const shareCloud=async()=>{
+  if(hasFailedFiles){setNotice('Есть незагруженные файлы. Повторите загрузку или удалите их.');return}
+  if(boardUploads.length){setNotice('Дождитесь загрузки файлов');return}
   if(cloudToken){
-   if(mediaRef.current.some(item=>item.upload)){setNotice('Дождитесь загрузки материалов или повторите загрузку');return}
+   if(!cloudAccess||mediaRef.current.some(item=>item.upload)){setNotice('Дождитесь подключения и загрузки материалов');return}
    if(cloudStatus!=='saved'){setNotice('Дождитесь сохранения доски перед отправкой ссылки');return}
    setShareOpen(true)
    return
@@ -375,39 +416,134 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
   })()
  }
  const cloudState=(status:CloudSyncStatus|'loading'|'failed')=>{setCloudStatus(status);if(status==='failed'){setCreatingRoom(false);pendingCloudShare.current=false}}
- const cloudLabel=cloudStatus==='saved'?'Сохранено в облаке':cloudStatus==='syncing'?'Сохранение…':cloudStatus==='offline'?'Нет соединения':cloudStatus==='error'?'Ошибка сохранения':cloudStatus==='failed'?'Ошибка подключения':'Подключение…'
- const cloudLink=cloudToken ? `${location.origin}${editorPath}#cloud=${cloudToken}` : ''
- async function openWorkspace() {
-  if(leavingForWorkspace.current)return
-  leavingForWorkspace.current=true
+ const uploadingFiles=boardUploads.length>0||media.some(item=>item.scope===boardScope&&item.upload==='uploading')
+ const cloudLabel=cloudStatus==='saved'?(uploadingFiles?'Загрузка файлов…':'Сохранено в облаке'):cloudStatus==='syncing'?'Сохранение…':cloudStatus==='offline'?'Нет соединения · правки на устройстве':cloudStatus==='denied'?(cloudAccess?.role==='viewer'?'Только просмотр · ваши неотправленные правки в этом браузере':'Нет доступа к комнате'):cloudStatus==='too-large'?'Доска больше облачного лимита':cloudStatus==='invalid'?'Облако не приняло изменения':cloudStatus==='failed'?'Ошибка подключения':'Подключение…'
+ const shownStatus=hasFailedFiles?'invalid':cloudToken?(cloudStatus==='saved'&&uploadingFiles?'syncing':cloudStatus):room?'local':uploadingFiles?'syncing':'saved'
+ const retrySync=()=>{void materialApi.current?.flush().catch(()=>{/* The status shows what went wrong. */})}
+ const saveConflicts=async()=>{
+  if(!editor||copying||!conflicts)return
+  setCopying(true)
   try{
-   await personalPersistence.current?.flush()
-   router.push('/')
+   const {missing}=await savePersonalCopy(editor,cloudTitle,conflicts,'мой вариант')
+   setConflicts(null)
+   setNotice((missing.length?'Вариант сохранён без файлов: '+missing.join(', '):'Ваш вариант сохранён')+' в разделе «Мои доски»')
   }catch{
-   setNotice('Не удалось сохранить доску перед выходом. Попробуйте ещё раз.')
+   setNotice('Не удалось сохранить ваш вариант')
   }finally{
-   leavingForWorkspace.current=false
+   setCopying(false)
   }
  }
- return <main className="workspace" data-background={background} data-grid={grid ? "visible" : "hidden"} data-grid-style={gridStyle} onDragEnter={e=>{e.preventDefault();dragDepth.current++;setDragging(true)}} onDragOver={e=>e.preventDefault()} onDragLeave={e=>{e.preventDefault();dragDepth.current--;if(dragDepth.current<=0){dragDepth.current=0;setDragging(false)}}} onDropCapture={e=>{dragDepth.current=0;setDragging(false);if(!Array.from(e.dataTransfer.files).some(isBoardFile))return;e.preventDefault();e.stopPropagation();addFiles(e.dataTransfer.files,{x:e.clientX,y:e.clientY})}} onDrop={e=>{e.preventDefault();if(e.dataTransfer.files.length)addFiles(e.dataTransfer.files)}}>
+ const saveCopy=async()=>{
+  if(!editor||copying)return
+  setCopying(true)
+  try{
+   const {board,missing}=await savePersonalCopy(editor,cloudToken?cloudTitle:personalBoard.title)
+   setLeaving(null)
+   router.push(boardHref(board))
+   setNotice(missing.length?'Копия сохранена без файлов: '+missing.join(', '):'Копия сохранена на этом устройстве')
+  }catch{
+   setNotice('Не удалось сохранить копию на устройстве')
+  }finally{
+   setCopying(false)
+  }
+ }
+ const cloudLink=cloudToken ? `${location.origin}${editorPath}#cloud=${cloudToken}` : ''
+ const finishLeaving=(target:LeaveTarget)=>{
+  setLeaving(null)
+  if(target==='workspace')router.push('/')
+  else leaveRoom()
+ }
+ /**
+  * The only way out of a board: to the board list or from a room back to the
+  * personal board. It ends the current edit, waits for file uploads and for
+  * the cloud to confirm the last edits before the room is closed.
+  */
+ async function leave(target:LeaveTarget){
+  if(leavingBoard.current)return
+  if(cloudToken&&!editor&&!materialApi.current){finishLeaving(target);return}
+  leavingBoard.current=true
+  const scope=boardScope, cloud=!!cloudToken
+  let files:string[]=[]
+  try{
+   if(editor&&!editor.isDisposed){
+    editor.complete()
+    if(editor.getEditingShapeId())editor.setEditingShape(null)
+    editor.store._flushHistory()
+   }
+   setLeaving({target,phase:'saving',files:[],localSaved:false})
+   const uploads=await settleUploads(scope,cloud?60_000:30_000)
+   const unsentWindows=mediaRef.current.filter(item=>item.scope===scope&&item.upload).map(item=>item.name)
+   files=[...new Set([...failedCards(editor),...uploads.waiting,...unsentWindows])]
+   if(cloud){
+    const api=materialApi.current
+    if(!api)throw new CloudFlushError('offline')
+    await api.flush()
+   }
+   await personalPersistence.current?.flush()
+   if(files.length){
+    if(cloud)await materialApi.current!.saveLocally()
+    setLeaving({target,phase:'problem',problem:'uploads',files,localSaved:true})
+    return
+   }
+   finishLeaving(target)
+  }catch(error){
+   if(!cloud){
+    setLeaving(null)
+    setNotice('Не удалось сохранить доску перед выходом. Попробуйте ещё раз.')
+    return
+   }
+   const problem=error instanceof CloudFlushError?error.problem:'offline'
+   files=[...new Set([...files,...failedCards(editor),...pendingUploads(scope).map(item=>item.name),...mediaRef.current.filter(item=>item.scope===scope&&item.upload).map(item=>item.name)])]
+   setLeaving({target,phase:'problem',problem,files,localSaved:false})
+   try{
+    if(!materialApi.current)return
+    await materialApi.current.saveLocally()
+    setLeaving(current=>current&&current.target===target?{...current,localSaved:true}:current)
+   }catch{/* Leaving stays unavailable until the copy is on disk. */}
+  }finally{
+   leavingBoard.current=false
+  }
+ }
+ const leaveWithLocalCopy=async(target:LeaveTarget)=>{
+  try{await personalPersistence.current?.flush()}catch{/* The personal board was not changed in the room. */}
+  finishLeaving(target)
+ }
+ useEffect(()=>{
+  if(!boardUploads.length)return
+  // File bytes being uploaded live only in this tab until the upload ends.
+  const warn=(event:BeforeUnloadEvent)=>{event.preventDefault()}
+  window.addEventListener('beforeunload',warn)
+  return()=>window.removeEventListener('beforeunload',warn)
+ },[boardUploads.length])
+ return <main className="workspace" data-background={background} data-grid={grid ? "visible" : "hidden"} data-grid-style={gridStyle} onDragEnter={e=>{e.preventDefault();dragDepth.current++;setDragging(true)}} onDragOver={e=>e.preventDefault()} onDragLeave={e=>{e.preventDefault();dragDepth.current--;if(dragDepth.current<=0){dragDepth.current=0;setDragging(false)}}} onDropCapture={e=>{dragDepth.current=0;setDragging(false);if(readonly){e.preventDefault();e.stopPropagation();return}if(!Array.from(e.dataTransfer.files).some(isBoardFile))return;e.preventDefault();e.stopPropagation();addFiles(e.dataTransfer.files,{x:e.clientX,y:e.clientY})}} onDrop={e=>{e.preventDefault();if(e.dataTransfer.files.length)addFiles(e.dataTransfer.files)}}>
   <div className="canvas" ref={canvasContainer}>
    {(!room&&!cloudToken||personalEditor.current)&&<div className="personal-canvas" inert={!!(room||cloudToken)} style={{visibility:room||cloudToken?'hidden':undefined}}>
-    <Tldraw licenseKey={process.env.NEXT_PUBLIC_TLDRAW_LICENSE_KEY} hideUi components={canvasComponents} persistenceKey={persistenceKey} shapeUtils={pdfShapeUtils} onMount={mountPersonal}/>
+    <Tldraw licenseKey={process.env.NEXT_PUBLIC_TLDRAW_LICENSE_KEY} hideUi components={canvasComponents} persistenceKey={persistenceKey} shapeUtils={boardShapeUtils} onMount={mountPersonal}/>
    </div>}
-   {cloudToken?<CloudCanvas key={cloudToken} token={cloudToken} onMount={mount} components={canvasComponents} onStatus={cloudState} onReady={cloudReady} onMaterials={receiveMaterials}/>:room?<SyncCanvas token={room} onMount={mount} components={canvasComponents}/>:null}
+   {cloudToken?<CloudCanvas key={cloudToken} token={cloudToken} onMount={mount} components={canvasComponents} onStatus={cloudState} onReady={cloudReady} onMaterials={receiveMaterials} onConflicts={setConflicts} onAccess={(room,role)=>setCloudAccess(role?{room,role}:null)}/>:room?<SyncCanvas token={room} onMount={mount} components={canvasComponents}/>:null}
   </div>
   <header className="topbar">
-   <Link href="/" className="brand-icon" title="Мои доски" aria-label="Мои доски" onNavigate={event=>{event.preventDefault();void openWorkspace()}}>φ</Link>
+   <Link href="/" className="brand-icon" title="Мои доски" aria-label="Мои доски" onNavigate={event=>{event.preventDefault();void leave('workspace')}}>φ</Link>
    <div className="board-name">
     <h1>{cloudToken ? cloudTitle : personalBoard.title}</h1>
-    <span className="board-status" role="status" data-status={cloudToken ? cloudStatus : room ? 'local' : 'saved'}>
-     <span className="status-dot" aria-hidden="true"/>
-     <span>{cloudToken ? cloudLabel : room ? 'Комната на этом компьютере' : 'Сохранено на устройстве'}</span>
+    <span className="board-status-row">
+     <span className="board-status" role="status" data-status={shownStatus}>
+      <span className="status-dot" aria-hidden="true"/>
+      <span>{hasFailedFiles ? 'Не все файлы загружены' : cloudToken ? cloudLabel : room ? 'Комната на этом компьютере' : uploadingFiles ? 'Сохранение файлов…' : 'Сохранено на устройстве'}</span>
+     </span>
+     {cloudToken && cloudStatus === 'offline' && <button type="button" className="status-action" onClick={retrySync}>Повторить</button>}
+     {cloudToken && cloudStatus === 'denied' && !editor && <button type="button" className="status-action" onClick={() => location.reload()}>Войти заново</button>}
+     {cloudToken && cloudStatus === 'denied' && editor && <button type="button" className="status-action" disabled={copying} onClick={() => void saveCopy()}>{copying ? 'Сохранение…' : 'Сохранить копию'}</button>}
+     {cloudToken && (cloudStatus === 'too-large' || cloudStatus === 'invalid') && <button type="button" className="status-action" disabled={copying} onClick={() => void saveCopy()}>{copying ? 'Сохранение…' : 'Сохранить копию'}</button>}
     </span>
    </div>
    <div className="header-actions">
-    <span className="session">{cloudToken ? 'Облачная комната' : room ? 'Локальная комната' : 'Личная доска'}</span>
-    {(room || cloudToken) && <button type="button" className="header-button exit-room" title="На личную доску" onClick={leaveRoom}>
+    <span className="session">{cloudToken ? cloudAccess ? roleLabels[cloudAccess.role] : 'Облачная комната' : room ? 'Локальная комната' : 'Личная доска'}</span>
+    {cloudToken && cloudAccess && cloudAccess.role !== 'owner' && follow.available && <button type="button" className="header-button follow" aria-pressed={follow.following} onClick={() => teacherCamera.current?.follow(!follow.following)}>
+     <Eye size={16} aria-hidden="true"/>
+     <span className="header-button-label">{follow.following ? 'Вы следите за преподавателем' : 'Следовать за преподавателем'}</span>
+    </button>}
+    {(room || cloudToken) && <button type="button" className="header-button exit-room" title="На личную доску" onClick={() => void leave('personal')}>
      <ArrowLeft size={16} aria-hidden="true"/>
      <span className="header-button-label">На личную доску</span>
     </button>}
@@ -415,23 +551,31 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
      <Users size={16} aria-hidden="true"/>
      <span className="header-button-label">{room ? 'Ссылка на локальную комнату' : 'Локальная комната'}</span>
     </button>}
-    <button type="button" className="header-button share" title="Поделиться" disabled={!editor || creatingRoom} onClick={() => void shareCloud()}>
+    {cloudToken && cloudAccess?.role === 'owner' && <button type="button" className="header-button history" title="История доски" aria-label="История доски" disabled={shownStatus!=='saved'} onClick={() => setHistoryOpen(true)}>
+     <History size={16} aria-hidden="true"/>
+    </button>}
+    <button type="button" className="header-button export" title="Экспорт в PDF" aria-label="Экспорт в PDF" disabled={!editor} onClick={() => { editor?.complete(); setExportOpen(true) }}>
+     <FileDown size={16} aria-hidden="true"/>
+    </button>
+    <button type="button" className="header-button share" title="Поделиться" disabled={!editor || creatingRoom || uploadingFiles || hasFailedFiles || !!cloudToken&&!cloudAccess} onClick={() => void shareCloud()}>
      <Link2 size={16} aria-hidden="true"/>
      <span className="header-button-label">{creatingRoom ? 'Создание…' : 'Поделиться'}</span>
     </button>
    </div>
   </header>
-  <nav className="left-tools glass" aria-label="Инструменты доски"><div className="tool-group">{tools.map((t,i)=><div key={t.id} className={i===2||i===5?'tool-separator':''}><button className={'tool '+(active===t.id?'selected':'')} title={`${t.label} (${t.key})`} aria-label={t.label} aria-pressed={active===t.id} onClick={()=>{if(active===t.id && menu===t.id)setMenu(null);else choose(t.id)}}><t.icon size={19} strokeWidth={1.7}/>{['draw','highlight','eraser','arrow','geo','text'].includes(t.id)&&<span className="tool-corner"/>}</button></div>)}</div><div className="tool-separator"><button className="tool" title="Добавить файл" aria-label="Добавить файл" onClick={()=>{setMenu(null);input.current?.click()}}><Paperclip size={19}/></button><button className={'tool '+(menu==='background'?'selected':'')} title="Фон и сетка" aria-label="Фон и сетка" aria-expanded={menu==='background'} onClick={()=>setMenu(menu==='background'?null:'background')}><Settings2 size={19}/></button></div>
-  {menu&&<div className="tool-popover" role="dialog" aria-label={menu==='background'?'Фон и сетка':'Настройки инструмента'}><div className="popover-title"><strong>{menu==='background'?'Фон и сетка':tools.find(t=>t.id===menu)?.label}</strong><button aria-label="Закрыть" onClick={()=>setMenu(null)}><X size={15}/></button></div>{menu==='background'?<><span className="popover-label">Цвет фона</span><div className="background-swatches">{[{id:'white',name:'Белый',hex:'#ffffff'},{id:'cream',name:'Бумажный',hex:'#f7f1e4'},{id:'blue',name:'Голубой',hex:'#e8f1f7'},{id:'dark',name:'Тёмный',hex:'#171a22'}].map(c=><button key={c.id} title={c.name} aria-label={c.name} aria-pressed={background===c.id} className={'background-swatch '+(background===c.id?'current':'')} style={{background:c.hex}} onClick={()=>{setBackground(c.id);localStorage.setItem('physics-board-background',c.id)}}>{background===c.id&&<Check size={16} color={c.id==='dark'?'white':'#242833'}/>}</button>)}</div><span className="popover-label">Разметка</span><div className="grid-options"><button className={!grid?'current':''} onClick={()=>{if(grid)toggleGrid()}}>Без сетки</button><button className={grid?'current':''} onClick={()=>{if(!grid)toggleGrid()}}>Сетка</button></div><span className="popover-label">Вид сетки</span><div className="grid-options"><button aria-pressed={gridStyle==='notebook'} className={gridStyle==='notebook'?'current':''} onClick={()=>{setGridStyle('notebook');localStorage.setItem('physics-board-grid-style','notebook')}}>Тетрадь</button><button aria-pressed={gridStyle==='graph'} className={gridStyle==='graph'?'current':''} onClick={()=>{setGridStyle('graph');localStorage.setItem('physics-board-grid-style','graph')}}>Миллиметровка</button></div><span className="popover-label">Привязка к клеткам</span><div className="grid-options"><button aria-pressed={!snapToGrid} className={!snapToGrid?'current':''} onClick={()=>{if(snapToGrid)toggleSnap()}}>Выключена</button><button aria-pressed={snapToGrid} className={snapToGrid?'current':''} onClick={()=>{if(!snapToGrid)toggleSnap()}}>Включена</button></div></>:menu==='eraser'?<><span className="popover-label">Режим ластика</span><div className="grid-options eraser-options"><button aria-pressed={eraserMode==='stroke'} className={eraserMode==='stroke'?'current':''} onClick={()=>{setEraserMode('stroke');editor?.setCurrentTool('eraser')}}>Весь штрих</button><button aria-pressed={eraserMode==='partial'} className={eraserMode==='partial'?'current':''} onClick={()=>{setEraserMode('partial');editor?.setCurrentTool('pixel-eraser')}}>Часть штриха</button></div><p className="eraser-description">{eraserMode==='partial'?'Стирает части карандаша и маркера.':'Удаляет объект целиком.'}</p></>:<>{menu==='geo'&&<><span className="popover-label">Фигура</span><div className="shape-options">{([{id:'rectangle',name:'Прямоугольник',icon:Square},{id:'ellipse',name:'Круг',icon:Circle},{id:'triangle',name:'Треугольник',icon:Shapes}] as const).map(shape=><button key={shape.id} title={shape.name} aria-label={shape.name} onClick={()=>{editor?.setStyleForNextShapes(GeoShapeGeoStyle,shape.id);editor?.setCurrentTool('geo')}}><shape.icon size={19}/></button>)}</div></>}{(menu==='geo'||menu==='arrow')&&<><span className="popover-label">Линия</span><div className="grid-options dash-options">{([{id:'draw',name:'От руки'},{id:'solid',name:'Сплошная'},{id:'dashed',name:'Пунктирная'}] as const).map(item=><button key={item.id} aria-pressed={dashStyle===item.id} className={dashStyle===item.id?'current':''} onClick={()=>{setDashStyle(item.id);editor?.setStyleForNextShapes(DefaultDashStyle,item.id)}}>{item.name}</button>)}</div></>}<span className="popover-label">Цвет</span><div className="popover-swatches">{colors.map(c=><button key={c.id} title={c.id} aria-label={`Цвет ${c.id}`} aria-pressed={color===c.id} className={'swatch '+(color===c.id?'chosen':'')} style={{'--swatch':c.hex} as React.CSSProperties} onClick={()=>{setColor(c.id);editor?.setStyleForNextShapes(DefaultColorStyle,c.id)}}/>)}</div><span className="popover-label">Толщина</span><div className="size-options">{([{id:'s',name:'Тонкая',dot:4},{id:'m',name:'Средняя',dot:7},{id:'l',name:'Толстая',dot:10}] as const).map(item=><button key={item.id} title={item.name} aria-label={item.name} aria-pressed={size===item.id} className={size===item.id?'current':''} onClick={()=>{setSize(item.id);editor?.setStyleForNextShapes(DefaultSizeStyle,item.id)}}><span style={{width:item.dot,height:item.dot}}/></button>)}</div></>}</div>}</nav>
-  {panel?<aside className="sidepanel glass"><div className="panel-heading"><div><span className="overline">ВАША БИБЛИОТЕКА</span><h2>Материалы</h2></div><button className="icon-btn" title="Закрыть панель" onClick={()=>setPanel(false)}><PanelRightClose size={18}/></button></div><p className="panel-copy">Всё необходимое для занятия<br/>под рукой.</p><button className="upload" onClick={()=>input.current?.click()}><span className="upload-icon"><Upload size={19}/></span><strong>Добавить файл</strong><small>Перетащите сюда или выберите</small><span className="formats">PDF, Word, изображения и другие файлы</span></button><div className="section-heading"><h3>Быстрые фигуры</h3><Shapes size={16}/></div><p className="section-copy">Нажмите, чтобы добавить на доску</p><div className="presets">{[{id:'slope',symbol:'◩',name:'Плоскость'},{id:'block',symbol:'▱',name:'Тело'},{id:'axes',symbol:'↗',name:'Оси X / Y'},{id:'spring',symbol:'∿',name:'Пружина'},{id:'resistor',symbol:'▭',name:'Резистор'},{id:'capacitor',symbol:'⊣⊢',name:'Конденсатор'},{id:'lens',symbol:'⬭',name:'Линза'}].map(p=><button key={p.id} onClick={()=>stamp(p.id as Preset)}><span>{p.symbol}</span><small>{p.name}</small></button>)}</div><div className="panel-footer"><span className="tiny-dot"/> Ваше пространство для работы</div></aside>:<button className="open-panel glass" onClick={()=>setPanel(true)}><Paperclip size={17}/> Материалы</button>}
-  <div className="bottom-left glass"><button title="Отменить" onClick={()=>editor?.undo()}><Undo2 size={17}/></button><button title="Повторить" onClick={()=>editor?.redo()}><Redo2 size={17}/></button></div>
-  <div className="bottom-center glass"><button title="Уменьшить" onClick={()=>{editor?.zoomOut()}}><Minus size={17}/></button><button className="zoom" title="Показать всю доску" onClick={()=>{editor?.zoomToFit()}}>Вписать</button><button title="Увеличить" onClick={()=>{editor?.zoomIn()}}><Plus size={17}/></button></div>
+  {readonly&&cloudAccess&&<div className="readonly-banner" role="status">Режим просмотра: можно двигать и масштабировать свой вид</div>}
+  {!readonly&&<BoardToolbar editor={editor} active={active} choose={choose} menu={menu} setMenu={setMenu} addFile={()=>input.current?.click()} insertPhysics={insertPhysics} settings={settings}/>}
+  {!readonly&&<PhysicsEditors editor={editor}/>}
+  {!readonly&&<MaterialsPanel open={panel} setOpen={setPanelOpen} addFile={()=>input.current?.click()} insertPreset={stamp}/>}
+  {!readonly&&<div className="bottom-left glass"><button title="Отменить" onClick={()=>editor?.undo()}><Undo2 size={17}/></button><button title="Повторить" onClick={()=>editor?.redo()}><Redo2 size={17}/></button></div>}
+  <div className="bottom-center glass"><button title="Уменьшить" onClick={()=>{editor?.zoomOut()}}><Minus size={17}/></button><button className="zoom" title="Показать всю доску" onClick={()=>{if(editor)fitToFreeArea(editor)}}>Вписать</button><button title="Увеличить" onClick={()=>{editor?.zoomIn()}}><Plus size={17}/></button></div>
   <div className="bottom-hint"><span>✦</span> Пространство для больших идей</div>
   <input ref={input} type="file" multiple hidden onChange={e=>{if(e.target.files)addFiles(e.target.files);e.target.value=''}}/>
-  {media.map(m=><div className="media-window glass" key={m.id} onPointerDownCapture={e=>{if(!(e.target as HTMLElement).closest('button'))focusMedia(m.id)}} onClickCapture={e=>{if((e.target as HTMLElement).closest('button'))focusMedia(m.id)}} style={{'--media-x':m.x+'px','--media-y':m.y+'px',zIndex:m.pinned?32:30,display:m.minimized?'none':undefined} as React.CSSProperties}><div className="media-header" onPointerDown={e=>move(e,m.id)}><FileText size={16}/><strong>{m.name}</strong>{m.upload==='uploading'&&<span className="media-upload">Загрузка…</span>}{m.upload==='failed'&&<button className="retry-upload" onClick={()=>void retryMaterial(m).catch(error=>setNotice(error.message))}>Повторить загрузку</button>}<button title={m.pinned?'Открепить окно':'Закрепить поверх окон'} aria-label={m.pinned?'Открепить окно':'Закрепить поверх окон'} aria-pressed={!!m.pinned} onClick={()=>patch(m.id,{pinned:!m.pinned})}>{m.pinned?<PinOff size={16}/>:<Pin size={16}/>}</button><button title="Свернуть" onClick={()=>patch(m.id,{minimized:true})}><Minus size={16}/></button><button title={m.shared?'Закрыть для всех':'Закрыть'} onClick={()=>closeMedia(m.id)}><X size={16}/></button></div><div className="image-preview"><img src={m.url} alt={m.name}/></div><div className="media-footer">Изображение <button onClick={()=>{void insertLocalImage(m.url).catch(()=>setNotice('Не удалось добавить изображение'))}}>На доску</button></div></div>)}
-  {media.some(m=>m.minimized)&&<div className="dock glass">{media.filter(m=>m.minimized).map(m=><button key={m.id} onClick={()=>{patch(m.id,{minimized:false});focusMedia(m.id)}}><FileText size={15}/>{m.name}</button>)}</div>}
+  <MediaWindows readonly={readonly} media={media} patch={patch} focus={focusMedia} close={closeMedia} retry={item=>void retryMaterial(item).catch(error=>setNotice(error.message))} insert={item=>{void insertLocalImage(item.url).catch(()=>setNotice('Не удалось добавить изображение'))}}/>
   {licenseBlocked&&<div className="license-notice" role="alert"><div><strong>Доска временно недоступна</strong><p>Лицензия редактора не активна. Пожалуйста, сообщите владельцу доски.</p></div></div>}
-  {creatingRoom&&<div className="room-creating" role="status">Создаём комнату и сохраняем материалы…</div>}{shareOpen&&cloudToken&&<div className="modal-backdrop" onClick={()=>setShareOpen(false)}><section className="share-dialog" role="dialog" aria-modal="true" aria-label="Пригласить на доску" onClick={e=>e.stopPropagation()}><div className="formula-heading"><h2>Пригласить на доску</h2><button aria-label="Закрыть" onClick={()=>setShareOpen(false)}><X size={18}/></button></div><p>Любой, у кого есть ссылка, сможет открыть и редактировать эту доску.</p><input aria-label="Ссылка на доску" readOnly value={cloudLink} onFocus={e=>e.currentTarget.select()}/>{['localhost','127.0.0.1'].includes(location.hostname)&&<p>Сейчас адрес ведёт на этот компьютер. Для доступа с других устройств нужно опубликовать приложение.</p>}<div className="formula-actions"><button onClick={()=>setShareOpen(false)}>Закрыть</button><button className="primary" onClick={()=>{void navigator.clipboard?.writeText(cloudLink).then(()=>setNotice('Ссылка скопирована')).catch(()=>setNotice('Скопируйте ссылку из поля'))}}>Копировать ссылку</button></div></section></div>}{dragging&&<div className="drop-overlay"><div><Upload size={30}/><strong>Отпустите файл здесь</strong><span>Файл появится на доске</span></div></div>}{notice&&<div className="toast">{notice}</div>}
+  {creatingRoom&&<div className="room-creating" role="status">Создаём комнату и сохраняем материалы…</div>}{shareOpen&&cloudToken&&cloudAccess&&(cloudAccess?.role==='owner'
+   ?<OwnerShareDialog room={cloudAccess.room} editorToken={cloudToken} linkFor={token=>`${location.origin}${editorPath}#cloud=${token}`} close={()=>setShareOpen(false)} notify={setNotice}/>
+   :<ShareDialog link={cloudLink} roleKnown={!!cloudAccess} close={()=>setShareOpen(false)} notify={setNotice}/>)}{dragging&&<div className="drop-overlay"><div><Upload size={30}/><strong>Отпустите файл здесь</strong><span>Файл появится на доске</span></div></div>}{leaving&&<LeaveDialog state={leaving} copying={copying} stay={()=>setLeaving(null)} retry={()=>void leave(leaving.target)} leave={()=>void leaveWithLocalCopy(leaving.target)} saveCopy={()=>void saveCopy()}/>}{conflicts&&<ConflictDialog count={conflicts.length} copying={copying} close={()=>setConflicts(null)} saveCopy={()=>void saveConflicts()}/>}{historyOpen&&cloudAccess?.role==='owner'&&<VersionsDialog room={cloudAccess.room} editorPath={editorPath} close={()=>setHistoryOpen(false)} notify={setNotice}/>}{exportOpen&&editor&&<ExportDialog editor={editor} title={cloudToken ? cloudTitle : personalBoard.title} close={closeExport}/>}{notice&&<div className="toast">{notice}</div>}
  </main>
 }
 

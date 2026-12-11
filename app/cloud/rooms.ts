@@ -4,12 +4,14 @@ import * as Y from 'yjs'
 import { ensureAnonymousSession, getCloudClient } from './client'
 import { publishCloudUpdate } from './publish'
 import { seedCloudDocument } from './store-binding'
+import type { SharedMaterial } from './material-data'
 import { encodeUpdate, uuidPattern } from './wire'
 
 const bucket = 'board-materials'
 const tokenPattern = /^[a-f0-9]{64}$/
 export type CloudRoom = { id: string; revision: number; snapshot: TLStoreSnapshot }
 export class CloudRoomNotFound extends Error {}
+export class CloudAccessDenied extends Error {}
 
 function newToken(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2, '0')).join('')
@@ -29,10 +31,11 @@ export async function createCloudRoom(snapshot: TLStoreSnapshot, client: Supabas
   return { id: data, token }
 }
 
-export async function initializeCloudRoom(room: string, snapshot: TLStoreSnapshot, client = getCloudClient()) {
+export async function initializeCloudRoom(room: string, snapshot: TLStoreSnapshot, client = getCloudClient(), materials: SharedMaterial[] = []) {
  const doc = new Y.Doc()
  try {
   seedCloudDocument(doc, snapshot)
+  if (materials.length) doc.transact(() => { for (const material of materials) doc.getMap('materials').set(material.id, material) })
   await publishCloudUpdate(client, room, encodeUpdate(Y.encodeStateAsUpdate(doc)), undefined, true)
  } finally {
   doc.destroy()
@@ -44,6 +47,7 @@ export async function resolveCloudRoom(token: string, client = getCloudClient())
   await ensureAnonymousSession(client)
   const { data: id, error: joinError } = await client.rpc('join_board_room', { p_token: token })
   if (joinError?.code === 'P0002') throw new CloudRoomNotFound('Комната не найдена или ссылка недействительна')
+  if (joinError?.code === '42501') throw new CloudRoomNotFound('Доступ к комнате закрыт')
   if (joinError || typeof id !== 'string') throw new Error('Не удалось подключиться к комнате')
   return id
 }
@@ -77,3 +81,58 @@ export async function getRoomMaterialUrl(roomId:string, path:string, client:Supa
   return data.signedUrl
 }
 
+
+export type CloudRole = 'owner' | 'editor' | 'viewer'
+export type CloudMember = { userId: string; role: Exclude<CloudRole, 'owner'>; joinedAt: string; you: boolean }
+
+/** This browser's role in the room; the server checks it again on every write. */
+export async function cloudRole(roomId: string, client: SupabaseClient = getCloudClient()): Promise<CloudRole> {
+  validateRoomId(roomId)
+  const { data: session } = await client.auth.getSession()
+  const user = session.session?.user.id
+  if (!user) throw new Error('Нет входа в браузере')
+  const [room, member] = await Promise.all([
+    client.from('board_rooms').select('owner_id').eq('id', roomId).maybeSingle(),
+    client.from('board_members').select('role').eq('room_id', roomId).eq('user_id', user).maybeSingle(),
+  ])
+  if (room.error || member.error) throw new Error('Не удалось проверить права')
+  if (room.data?.owner_id === user) return 'owner'
+  if (!member.data) throw new CloudAccessDenied('Нет доступа к комнате')
+  return member.data.role === 'viewer' ? 'viewer' : 'editor'
+}
+
+/** A new link for the role. It replaces the previous link for that role. */
+export async function createCloudInvite(roomId: string, role: Exclude<CloudRole, 'owner'>, client: SupabaseClient = getCloudClient()): Promise<string> {
+  validateRoomId(roomId)
+  const token = newToken()
+  const { error } = await client.rpc('create_board_invite', { p_room: roomId, p_token: token, p_role: role })
+  if (error) throw new Error('Не удалось создать ссылку')
+  return token
+}
+
+/** Stop new joins by the link of this role. Members who already joined stay until removed. */
+export async function revokeCloudInvite(roomId: string, role: Exclude<CloudRole, 'owner'>, client: SupabaseClient = getCloudClient()) {
+  validateRoomId(roomId)
+  const { error } = await client.rpc('revoke_board_invite', { p_room: roomId, p_role: role })
+  if (error) throw new Error('Не удалось отозвать ссылку')
+}
+
+export async function listCloudMembers(roomId: string, client: SupabaseClient = getCloudClient()): Promise<CloudMember[]> {
+  validateRoomId(roomId)
+  const { data: session } = await client.auth.getSession()
+  const { data, error } = await client.from('board_members').select('user_id,role,joined_at').eq('room_id', roomId).order('joined_at')
+  if (error || !data) throw new Error('Не удалось загрузить участников')
+  return data.map(row => ({ userId: row.user_id, role: row.role === 'viewer' ? 'viewer' : 'editor', joinedAt: row.joined_at, you: row.user_id === session.session?.user.id }))
+}
+
+export async function setCloudMemberRole(roomId: string, userId: string, role: Exclude<CloudRole, 'owner'>, client: SupabaseClient = getCloudClient()) {
+  validateRoomId(roomId)
+  const { error } = await client.rpc('set_board_member_role', { p_room: roomId, p_user: userId, p_role: role })
+  if (error) throw new Error('Не удалось изменить права')
+}
+
+export async function removeCloudMember(roomId: string, userId: string, client: SupabaseClient = getCloudClient()) {
+  validateRoomId(roomId)
+  const { error } = await client.rpc('remove_board_member', { p_room: roomId, p_user: userId })
+  if (error) throw new Error('Не удалось закрыть доступ')
+}

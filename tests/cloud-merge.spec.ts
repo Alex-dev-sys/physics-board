@@ -122,7 +122,7 @@ test('a board update larger than 8 MiB is validated and saved in parts', async (
    const route = url.pathname.split('/').pop()
    if (url.pathname === '/api/board-sync') return POST(request)
    if (route === 'user') return Response.json({ id: user })
-   if (route === 'board_members') return Response.json([{ room_id: room }])
+   if (route === 'board_members') return Response.json([{ room_id: room, role: 'editor' }])
    if (route === 'board_rooms') return Response.json([{ id: room }])
    if (route === 'board_updates') return Response.json([])
    if (route === 'board_update_parts' && request.method === 'GET') return Response.json(parts)
@@ -131,9 +131,11 @@ test('a board update larger than 8 MiB is validated and saved in parts', async (
     return new Response(null, { status: 204 })
    }
    if (route === 'board_checkpoints' && request.method === 'GET') return Response.json([])
-   if (route === 'board_checkpoints' && request.method === 'POST') {
-    checkpoint = await request.json()
-    return new Response(null, { status: 201 })
+   if (route === 'commit_board_checkpoint' && request.method === 'POST') {
+    const body = await request.json()
+    expect(body.p_actor).toBe(user)
+    checkpoint = { revision: body.p_revision + 1, payload: body.p_payload }
+    return Response.json(true)
    }
    throw new Error('Unexpected fixture request ' + url.pathname)
   }

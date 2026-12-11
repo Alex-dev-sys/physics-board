@@ -5,4 +5,6 @@ playwright-report/
 .env*.local
 .rooms/
 .cloud-test-users.json
+.cloud-test-users.jsonl
 public/pdfjs/
+public/docx-viewer/vendor/

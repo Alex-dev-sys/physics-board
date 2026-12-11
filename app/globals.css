@@ -61,7 +61,13 @@
 .board-status > span:last-child { overflow: hidden; text-overflow: ellipsis; }
 .status-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: #b8a7ed; }
 .board-status[data-status="saved"] .status-dot { background: #84c9ac; }
-.board-status:is([data-status="offline"],[data-status="error"],[data-status="failed"]) .status-dot { background: #efb46d; }
+.board-status:is([data-status="offline"],[data-status="failed"]) .status-dot { background: #efb46d; }
+.board-status:is([data-status="denied"],[data-status="too-large"],[data-status="invalid"]) .status-dot { background: #f17c83; }
+.board-status-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.status-action { flex: none; padding: 1px 7px; border: 1px solid #5a6272; border-radius: 6px; color: #e9e6f5; background: transparent; font-size: 11px; line-height: 1.4; cursor: pointer; }
+.status-action:hover { background: #ffffff14; }
+.status-action:disabled { opacity: .6; cursor: default; }
+.leave-files { max-height: 120px; margin: -4px 0 0; padding-left: 18px; overflow: auto; color: #e3e6ee; font-size: 12px; line-height: 1.6; }
 .header-actions { display: flex; flex: none; align-items: center; gap: 6px; }
 .header-actions .session { padding: 0 8px; color: #b8bfce; font-size: 11px; white-space: nowrap; }
 .header-button {
@@ -161,3 +167,68 @@
 }
 .media-header{touch-action:none}
 .personal-canvas{position:absolute;inset:0}
+
+/* Physics objects */
+.board-formula { overflow: visible; pointer-events: all; }
+.board-formula-body { transform-origin: 0 0; display: flex; align-items: center; justify-content: center; font-size: 22px; line-height: 1.2; }
+.board-formula-math .katex-display { margin: 0; }
+.board-formula-math .katex { font-size: 1.1em; }
+.board-formula-draft { display: grid; gap: 2px; padding: 4px 8px; border: 1px dashed currentColor; border-radius: 6px; opacity: .85; }
+.board-formula-draft span { font-size: 10px; text-transform: uppercase; letter-spacing: .08em; opacity: .7; }
+.board-formula-draft code { font: 14px/1.4 ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; }
+.board-formula-probe { position: absolute; left: -10000px; top: 0; visibility: hidden; display: inline-flex; }
+.board-vector, .board-graph { overflow: visible; }
+.physics-menu { display: grid; gap: 6px; }
+.physics-menu button { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border: 1px solid #3d4450; border-radius: 8px; background: #2a303b; color: #c3b8e2; text-align: left; }
+.physics-menu button:hover { background: #3a3b50; border-color: #756a98; }
+.physics-menu span { display: grid; gap: 2px; }
+.physics-menu strong { color: #eceaf4; font-size: 12px; }
+.physics-menu small { color: #9aa2b0; font-size: 10px; }
+.physics-dialog { max-height: calc(100vh - 40px); overflow: auto; }
+.formula-snippets { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+.formula-snippets button { min-width: 32px; height: 30px; padding: 0 8px; border: 1px solid #4b5362; border-radius: 6px; background: #1f242d; color: #e7e4f2; font-size: 13px; cursor: pointer; }
+.formula-snippets button:hover { border-color: #aa98e4; }
+.physics-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; margin: 8px 0; }
+.physics-field { display: grid; gap: 5px; font-size: 11px; color: #c6cbd4; }
+.physics-field input { width: 100%; padding: 8px 10px; border: 1px solid #515a69; border-radius: 7px; background: #1c2029; color: #fff; font-size: 13px; }
+.physics-wide { grid-template-columns: auto 1fr; align-items: center; gap: 10px; font-size: 14px; }
+.physics-check { display: flex; align-items: center; gap: 8px; margin-top: 4px; font-size: 12px; color: #c6cbd4; }
+.header-button.export{padding-inline:10px}
+.export-dialog{width:min(760px,100%);max-height:calc(100vh - 40px);overflow:auto}
+.export-layout{display:grid;grid-template-columns:200px 1fr;gap:18px;align-items:start}
+.export-options fieldset{border:0;margin:0 0 14px;padding:0}
+.export-options legend{font-size:11px;color:#9ba4b2;margin-bottom:6px}
+.export-options label{display:flex;align-items:center;justify-content:flex-start;gap:8px;font-size:12px;color:#e7e9ee;padding:4px 0;text-align:left}
+.share-dialog .export-options input{width:auto;padding:0;margin:0;flex:none}
+.export-options label:has(input:disabled){opacity:.5}
+.export-preview{margin:0;display:grid;place-items:center;min-height:300px;background:#1c2029;border-radius:10px;padding:14px;position:relative}
+.export-preview img{display:block;max-width:100%;max-height:52vh;background:#fff;box-shadow:0 0 0 1px #6b7384,0 8px 24px #0006}
+.export-preview figcaption{position:absolute;font-size:12px;color:#c6cbd4;background:#282e39e6;padding:6px 10px;border-radius:6px}
+.export-missing p{color:#f0b6b6}
+@media (max-width:640px){.export-layout{grid-template-columns:1fr}.export-preview{min-height:200px}}
+.readonly-banner{position:absolute;left:50%;top:74px;transform:translateX(-50%);z-index:60;background:#282e39e6;border:1px solid #4b5362;color:#e7e9ee;font-size:12px;padding:7px 14px;border-radius:999px;pointer-events:none}
+.header-button.follow[aria-pressed=true]{background:#aa98e4;color:#211c2e;border-color:#aa98e4}
+.owner-share{width:min(520px,100%);max-height:calc(100vh - 40px);overflow:auto}
+.role-choice{border:0;margin:0 0 12px;padding:0}
+.role-choice legend{font-size:11px;color:#9ba4b2;margin-bottom:6px}
+.role-choice label{display:flex;align-items:center;gap:8px;font-size:12px;color:#e7e9ee;padding:3px 0}
+.share-dialog .role-choice input{width:auto;padding:0;margin:0}
+.members-title{font-size:13px;margin:20px 0 8px}
+.member-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.member-list li{display:flex;align-items:center;gap:8px;font-size:12px;color:#e7e9ee}
+.member-list li span{flex:1}
+.member-list select,.member-list button{background:#1c2029;color:#e7e9ee;border:1px solid #535b69;border-radius:6px;padding:5px 8px;font-size:11px}
+.owner-note{margin-top:14px;font-size:10.5px!important;color:#9ba4b2!important}
+.header-button.history{padding-inline:10px}
+.versions-dialog{width:min(640px,100%);max-height:calc(100vh - 40px);overflow:auto}
+.version-save{justify-content:flex-start;margin-top:4px}
+.version-list{list-style:none;margin:14px 0 0;padding:0;display:grid;gap:6px}
+.version-list li{display:flex;gap:8px;align-items:stretch}
+.version-list li[aria-current=true] .version-open{border-color:#aa98e4}
+.version-open{flex:1;display:grid;gap:2px;text-align:left;background:#1c2029;border:1px solid #3d4452;border-radius:8px;padding:8px 10px;color:#e7e9ee}
+.version-open strong{font-size:12px}.version-open span{font-size:10.5px;color:#9ba4b2}
+.version-list li>button:last-child{background:transparent;border:1px solid #535b69;border-radius:7px;color:#c6cbd4;font-size:11px;padding:0 10px}
+.version-preview{margin-top:16px}
+.version-preview-image{background:#fff;border-radius:8px;overflow:hidden;max-height:300px;display:grid;place-items:center}
+.version-preview-image img{max-width:100%;max-height:300px}
+.version-preview a{color:#c9bdf3}

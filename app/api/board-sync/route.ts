@@ -2,11 +2,22 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import * as Y from 'yjs'
 import type { TLStoreSnapshot } from 'tldraw'
 import { isSharedMaterial } from '../../cloud/material-data'
-import { seedCloudDocument, validateCloudDocument } from '../../cloud/store-binding'
+import { compactCloudDocument, seedCloudDocument, validateCloudDocument } from '../../cloud/store-binding'
 import { encodeUpdate, maxUpdateParts, maxUpdateSize, updatePartSize, uuidPattern } from '../../cloud/wire'
 
-type Checkpoint = { revision: number; payload: string }
-type RequestBody = { room: string; payload?: string; upload?: string; parts?: number; initialize?: boolean }
+type Checkpoint = { revision: number; generation: number; payload: string }
+type RequestBody = { room: string; payload?: string; upload?: string; parts?: number; initialize?: boolean; generation?: number }
+type CommitResult = { revision: number; generation: number } | { status: number; generation?: number }
+
+/**
+ * Above this size a checkpoint is rebuilt from its current records into a new
+ * generation. Yjs keeps a tombstone for every overwritten value, so a busy
+ * lesson grows the history much faster than the board itself.
+ */
+function compactThreshold() {
+ const value = Number(process.env.BOARD_COMPACT_BYTES)
+ return Number.isFinite(value) && value > 0 ? value : 4 * 1024 * 1024
+}
 
 function validateDocument(doc: Y.Doc, room: string, allowEmpty = false) {
  if (doc.store.pendingStructs || doc.store.pendingDs) throw new Error('Incomplete Yjs update')
@@ -82,11 +93,15 @@ async function recoverLegacy(db: SupabaseClient, room: string): Promise<Y.Doc> {
  }
 }
 
-async function commit(db: SupabaseClient, room: string, payload?: string, initialize = false) {
+async function commit(db: SupabaseClient, room: string, actor: string, payload?: string, initialize = false, generation?: number): Promise<CommitResult> {
  for (let attempt = 0; attempt < 4; attempt++) {
-  const { data, error } = await db.from('board_checkpoints').select('revision,payload').eq('room_id', room).maybeSingle<Checkpoint>()
+  const { data, error } = await db.from('board_checkpoints').select('revision,generation,payload').eq('room_id', room).maybeSingle<Checkpoint>()
   if (error) throw error
-  if (data && (!payload || initialize)) return { revision: data.revision }
+  const current = data ? Number(data.generation ?? 1) : 1
+  if (data && (!payload || initialize)) return { revision: data.revision, generation: current }
+  // An edit made against an earlier document must be merged by the client first.
+  // Clients without a generation wrote to generation 1 only.
+  if (data && (generation ?? 1) !== current) return { status: 409, generation: current }
   const doc = data || initialize ? new Y.Doc() : await recoverLegacy(db, room)
   try {
    if (data) Y.applyUpdate(doc, Buffer.from(data.payload, 'base64'))
@@ -99,20 +114,31 @@ async function commit(db: SupabaseClient, room: string, payload?: string, initia
      return { status: 422 }
     }
    }
-   if (data && Y.equalSnapshots(before, Y.snapshot(doc))) return { revision: data.revision }
-   const checkpoint = encodeUpdate(Y.encodeStateAsUpdate(doc))
+   if (data && Y.equalSnapshots(before, Y.snapshot(doc))) return { revision: data.revision, generation: current }
+   let checkpoint = encodeUpdate(Y.encodeStateAsUpdate(doc))
+   let next = current
+   if (data && checkpoint.length > compactThreshold()) {
+    // Try the compact form before refusing a board as too large.
+    const compacted = compactCloudDocument(doc)
+    try {
+     validateDocument(compacted, room)
+     const smaller = encodeUpdate(Y.encodeStateAsUpdate(compacted))
+    if (smaller.length < checkpoint.length * 0.75 || (checkpoint.length > maxUpdateSize && smaller.length <= maxUpdateSize)) {
+      checkpoint = smaller
+      next = current + 1
+     }
+    } finally {
+     compacted.destroy()
+    }
+   }
    if (checkpoint.length > maxUpdateSize) return { status: 413 }
    const revision = (data?.revision ?? 0) + 1
-   if (data) {
-    const write = await db.from('board_checkpoints').update({ revision, payload: checkpoint })
-     .eq('room_id', room).eq('revision', data.revision).select('revision').maybeSingle()
-    if (write.error) throw write.error
-    if (write.data) return { revision }
-   } else {
-    const write = await db.from('board_checkpoints').insert({ room_id: room, revision, payload: checkpoint })
-    if (!write.error) return { revision }
-    if (write.error.code !== '23505') throw write.error
-   }
+   const write = await db.rpc('commit_board_checkpoint', {
+    p_room: room, p_actor: actor, p_revision: revision - 1, p_generation: current, p_next: next, p_payload: checkpoint,
+   })
+   if (write.error?.code === '42501') return { status: 403 }
+   if (write.error) throw write.error
+   if (write.data === true) return { revision, generation: next }
   } finally {
    doc.destroy()
   }
@@ -137,16 +163,20 @@ export async function POST(request: Request) {
   body.payload !== undefined && (typeof body.payload !== 'string' || body.payload.length > updatePartSize) ||
   body.upload !== undefined && (typeof body.upload !== 'string' || !uuidPattern.test(body.upload) || !Number.isInteger(body.parts) || body.parts < 1 || body.parts > maxUpdateParts || body.payload !== undefined) ||
   body.initialize !== undefined && typeof body.initialize !== 'boolean' ||
+  body.generation !== undefined && (!Number.isSafeInteger(body.generation) || body.generation < 1) ||
   body.initialize && body.payload === undefined && !body.upload) return new Response(null, { status: 400 })
 
  const db = createClient(url, secret, { auth: { autoRefreshToken: false, persistSession: false } })
  try {
   const { data: { user }, error: authError } = await db.auth.getUser(token)
   if (authError || !user) return new Response(null, { status: 401 })
-  const { data: membership, error: memberError } = await db.from('board_members').select('room_id')
-   .eq('room_id', body.room).eq('user_id', user.id).maybeSingle()
+  // Checked on every request, so a role changed by the owner applies to the next write.
+  const { data: membership, error: memberError } = await db.from('board_members').select('room_id,role')
+   .eq('room_id', body.room).eq('user_id', user.id).maybeSingle<{ room_id: string; role: string }>()
   if (memberError) throw memberError
   if (!membership) return new Response(null, { status: 403 })
+  // Viewers read through row-level security; any write needs edit rights.
+  if (membership.role !== 'editor' && (body.payload !== undefined || body.upload || body.initialize)) return new Response(null, { status: 403 })
   if (body.initialize) {
    const owner = await db.from('board_rooms').select('id').eq('id', body.room).eq('owner_id', user.id).maybeSingle()
    if (owner.error) throw owner.error
@@ -166,8 +196,10 @@ export async function POST(request: Request) {
    payload = data.map(row => row.payload).join('')
   }
 
-  const result = await commit(db, body.room, payload, body.initialize)
-  if ('status' in result) return new Response(null, { status: result.status })
+  const result = await commit(db, body.room, user.id, payload, body.initialize, body.generation)
+  if ('status' in result) {
+   return result.generation ? Response.json({ reason: 'generation', generation: result.generation }, { status: result.status }) : new Response(null, { status: result.status })
+  }
   if (body.upload) {
    const cleanup = await db.from('board_update_parts').delete().eq('room_id', body.room)
     .eq('user_id', user.id).or('upload_id.eq.' + body.upload + ',created_at.lt.' + new Date(Date.now() - 86400000).toISOString())

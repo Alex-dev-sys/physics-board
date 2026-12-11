@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { openMaterials } from './board-helpers'
 
 test('the workspace opens the existing board and keeps new boards separate', async ({ page }) => {
  await page.goto('/')
@@ -15,6 +16,7 @@ test('the workspace opens the existing board and keeps new boards separate', asy
  await expect(page.getByRole('heading', { name: 'Электричество' })).toBeVisible()
  await expect(page.locator('.tl-canvas:visible')).toBeVisible()
  await expect(shapes).toHaveCount(0)
+ await openMaterials(page)
  await page.getByRole('button', { name: 'Резистор' }).click()
  await expect(shapes.first()).toBeVisible()
  const newCount = await shapes.count()
@@ -25,6 +27,7 @@ test('the workspace opens the existing board and keeps new boards separate', asy
  await page.getByRole('link', { name: /Электрические цепи/ }).click()
  await expect(page.getByRole('heading', { name: 'Электрические цепи' })).toBeVisible()
  await expect(shapes).toHaveCount(newCount)
+ await openMaterials(page)
  await page.getByRole('button', { name: 'Пружина' }).click()
  await page.goBack()
  await page.getByRole('link', { name: /Электрические цепи/ }).click()

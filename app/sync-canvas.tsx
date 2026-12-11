@@ -4,7 +4,7 @@ import { useSync } from '@tldraw/sync'
 import { FileHelpers, Tldraw, type Editor, type TLAssetStore, type TLComponents } from 'tldraw'
 import { isFileAsset, removeUnusedPdfAssets } from './pdf-assets'
 import { createBoardSchema } from './pdf-schema.mjs'
-import { pdfShapeUtils } from './pdf-shape'
+import { boardShapeUtils } from './board-shapes'
 
 // A room URL is a bearer capability. The local server only listens on loopback.
 const localSyncOrigin = 'http://127.0.0.1:5858'
@@ -23,7 +23,7 @@ export function SyncCanvas({token,onMount,components}:{token:string;onMount:(edi
  const store=useSync({uri:`ws://127.0.0.1:5858/connect/${token}`,assets,schema})
  if(store.status==='loading')return <div className="sync-status">Подключение к комнате…</div>
  if(store.status==='error')return <div className="sync-status" role="alert">Не удалось подключиться к комнате: {store.error.message}</div>
- return <Tldraw licenseKey={process.env.NEXT_PUBLIC_TLDRAW_LICENSE_KEY} hideUi store={store} shapeUtils={pdfShapeUtils} components={components} onMount={onMount}/>
+ return <Tldraw licenseKey={process.env.NEXT_PUBLIC_TLDRAW_LICENSE_KEY} hideUi store={store} shapeUtils={boardShapeUtils} components={components} onMount={onMount}/>
 }
 export async function createLocalRoom(editor:Editor) {
  const snapshot=structuredClone(editor.store.getStoreSnapshot())
