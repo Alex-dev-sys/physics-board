@@ -1,11 +1,12 @@
 // Runs inside a sandboxed frame with an opaque origin. It receives only the
-// bytes of a Word file and reports back whether the document was rendered.
+// bytes of a Word file. Only page images and status leave this frame.
 ;(function () {
  'use strict'
  var maxEntries = 4000
  var maxUnpackedBytes = 160 * 1024 * 1024
  var body = document.getElementById('document')
  var started = false
+ var pages = []
 
  function send(message) { parent.postMessage(message, '*') }
 
@@ -31,12 +32,13 @@
   if (entries > maxEntries || unpacked > maxUnpackedBytes) throw new Error('too-large')
  }
 
- function render(bytes) {
+ function render(bytes, inline) {
   return window.JSZip.loadAsync(bytes).then(function (zip) {
    checkArchive(zip)
    return window.docx.renderAsync(bytes, body, undefined, {
     inWrapper: true,
-    ignoreLastRenderedPageBreak: true,
+    ignoreLastRenderedPageBreak: !inline,
+    useBase64URL: inline,
     breakPages: true,
     // Embedded HTML would run in a frame of its own; it is not shown.
     renderAltChunks: false,
@@ -44,13 +46,91 @@
   })
  }
 
+ // Word stores explicit breaks and sometimes the page breaks of its last
+ // layout. For flowing text, cut between lines using the browser's layout.
+ async function paginate() {
+  await Promise.all(Array.from(body.querySelectorAll('img'), img => img.decode().catch(() => {})))
+  await document.fonts.ready
+  for (const section of body.querySelectorAll('.docx-wrapper > section.docx')) {
+   if (!section.style.width) section.style.width = '794px'
+   if (!section.style.minHeight) section.style.minHeight = '1123px'
+   if (!section.style.paddingLeft) section.style.padding = '72px 80px'
+   const style = getComputedStyle(section)
+   const width = section.offsetWidth, height = Math.round(parseFloat(style.minHeight))
+   if (!height || !width || width > 6000 || height > 6000) throw new Error('too-large')
+   const top = Math.min(height / 4, parseFloat(style.paddingTop))
+   const bottom = Math.min(height / 4, parseFloat(style.paddingBottom))
+   const total = section.offsetHeight
+   const lines = []
+   if (total > height + 2) {
+    const origin = section.getBoundingClientRect().top
+    const range = document.createRange()
+    range.selectNodeContents(section)
+    for (const box of range.getClientRects()) {
+     if (box.height > 0 && box.height < height / 3) lines.push([box.top - origin, box.bottom - origin])
+    }
+   }
+   let start = 0
+   while (start < total) {
+    if (pages.length >= 2000) throw new Error('too-large')
+    const margin = start ? top : 0
+    let end = start + height - margin
+    if (end >= total - 2) end = total
+    else {
+     end -= bottom
+     const limit = end
+     for (const [y, edge] of lines) {
+      if (y < limit && edge > limit && y > start + height / 3) end = Math.min(end, y)
+     }
+    }
+    pages.push({ section, width, height, start, end, margin })
+    start = end
+   }
+  }
+  if (!pages.length) throw new Error('invalid')
+  send({ type: 'pages', count: pages.length })
+ }
+
+ async function paint(index, request) {
+  const { section, width, height, start, end, margin } = pages[index - 1]
+  const scale = Math.min(2.5, Math.sqrt(3200000 / (width * height)), 4096 / Math.max(width, height))
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.round(width * scale)
+  canvas.height = Math.round(height * scale)
+  const sheet = document.createElement('div')
+  sheet.style.cssText = 'background:white;overflow:hidden;width:' + width + 'px;height:' + height + 'px'
+  for (const style of body.querySelectorAll('style')) sheet.append(style.cloneNode(true))
+  const clip = document.createElement('div')
+  clip.style.cssText = 'overflow:hidden;margin-top:' + margin + 'px;height:' + (end - start) + 'px'
+  const copy = section.cloneNode(true)
+  copy.style.transform = 'translateY(-' + start + 'px)'
+  clip.append(copy)
+  sheet.append(clip)
+  // Serialize only inside the sandbox. The board never inserts document HTML.
+  const xml = new XMLSerializer().serializeToString(sheet)
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + canvas.width + '" height="' + canvas.height +
+   '" viewBox="0 0 ' + width + ' ' + height + '"><foreignObject width="100%" height="100%">' + xml + '</foreignObject></svg>'
+  const image = new Image()
+  image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
+  await image.decode()
+  canvas.getContext('2d').drawImage(image, 0, 0)
+  const bitmap = await createImageBitmap(canvas)
+  parent.postMessage({ type: 'page', request, bitmap }, '*', [bitmap])
+ }
+
  window.addEventListener('message', function (event) {
   var data = event.data
-  if (event.source !== parent || started || !data || data.type !== 'render' || !(data.bytes instanceof ArrayBuffer)) return
+  if (event.source !== parent || !data) return
+  if (data.type === 'page' && Number.isInteger(data.page) && pages[data.page - 1]) {
+   paint(data.page, data.request).catch(() => send({ type: 'failed', request: data.request }))
+   return
+  }
+  if (started || data.type !== 'render' || !(data.bytes instanceof ArrayBuffer)) return
   started = true
-  render(data.bytes).then(function () {
+  render(data.bytes, data.inline === true).then(function () {
+   if (data.inline === true) return paginate()
    send({ type: 'rendered' })
-  }, function (error) {
+  }).catch(function (error) {
    send({ type: 'failed', reason: error && error.message === 'too-large' ? 'too-large' : 'invalid' })
   })
  })

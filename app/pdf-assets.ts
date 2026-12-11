@@ -48,7 +48,7 @@ export function isFileAsset(asset: TLAsset | undefined): asset is TLBookmarkAsse
 
 export const docxMimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 
-export function isDocxAsset(asset: TLAsset | undefined): asset is TLBookmarkAsset {
+export function isDocxAsset(asset: TLAsset | undefined): boolean {
  return isFileAsset(asset) && (asset.meta.mimeType === docxMimeType || /\.docx$/i.test(asset.props.title))
 }
 

@@ -21,6 +21,8 @@ const paragraph = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`
 
 export type WordFixture = {
  text: string
+ nextPage?: string
+ paragraphs?: string[]
  table?: string[][]
  picture?: boolean
  /** HTML embedded as an alternative-format chunk. */
@@ -30,7 +32,7 @@ export type WordFixture = {
 }
 
 export async function wordDocument(fixture: WordFixture | string): Promise<Buffer> {
- const { text, table, picture, html, externalPicture } = typeof fixture === 'string' ? { text: fixture } as WordFixture : fixture
+ const { text, nextPage, paragraphs, table, picture, html, externalPicture } = typeof fixture === 'string' ? { text: fixture } as WordFixture : fixture
  const zip = new JSZip()
  const relations: string[] = []
  let body = paragraph(text)
@@ -53,6 +55,8 @@ export async function wordDocument(fixture: WordFixture | string): Promise<Buffe
   relations.push('<Relationship Id="rIdChunk" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" Target="chunk.html"/>')
   body += '<w:altChunk r:id="rIdChunk"/>'
  }
+ if (paragraphs) body += paragraphs.map(paragraph).join('')
+ if (nextPage) body += '<w:p><w:r><w:br w:type="page"/></w:r></w:p>' + paragraph(nextPage)
  body += paragraph('Конец документа')
 
  zip.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +

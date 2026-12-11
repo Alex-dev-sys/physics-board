@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
+import { docxType, wordDocument } from './docx-fixture'
 
 type Pixels = { dark: number; grid: number; width: number; height: number }
 
@@ -42,6 +43,26 @@ test.beforeEach(async ({ page }) => {
  await page.addInitScript(() => localStorage.setItem('physics-board-initialized-v1', '1'))
  await page.goto('/board')
  await expect(page.locator('.tl-canvas')).toBeVisible()
+})
+
+test('the PDF export includes the selected Word page with its picture', async ({ page }) => {
+ const buffer = await wordDocument({text:'Задача', picture:true, nextPage:'Ответ'})
+ await page.locator('input[type=file]').setInputFiles({name:'Урок.docx', mimeType:docxType, buffer})
+ await expect(page.locator('.board-pdf canvas')).toBeVisible()
+ const exportPage = async () => {
+  await page.getByTitle('Экспорт в PDF').click()
+  const dialog = page.getByRole('dialog', {name:'Экспорт в PDF'})
+  const pixels = await previewPixels(page)
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
+  await dialog.getByRole('button', {name:'Отмена'}).click()
+  return pixels.dark
+ }
+ const first = await exportPage()
+ await page.getByTitle('Следующая страница').click()
+ await expect(page.locator('.board-pdf canvas')).toBeVisible()
+ const second = await exportPage()
+ expect(second).toBeGreaterThan(50)
+ expect(first).toBeGreaterThan(second + 2000)
 })
 
 test('the PDF sheet shows the task page, formulas and labels, with a chosen orientation and grid', async ({ page, browser }) => {

@@ -60,7 +60,8 @@ test('a failed file remains visible to the exit check until the card is deleted'
 })
 
 async function openPreview(page: Page, name: string) {
- const card = page.locator('[data-shape-type=pdf]', { hasText: name })
+ const card = page.locator('.board-pdf[aria-label="' + name + '"] canvas')
+ await expect(card).toBeVisible()
  const box = (await card.boundingBox())!
  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
  await page.getByTitle('Открыть документ').click()
@@ -86,22 +87,22 @@ test('a failed DOCX can be reattached in place after reopening the board', async
  await (await chooser).setFiles(doc)
  await expect(card).toHaveCount(1)
  await expect(card).toHaveAttribute('data-shape-id', id!)
- await expect(card).toContainText('Дважды нажмите, чтобы открыть')
+ await expect(card.locator('canvas')).toBeVisible()
  await expect(page.getByTitle('Поделиться')).toBeEnabled()
  await page.getByTitle('Открыть документ').click()
  const frame = page.getByRole('dialog', { name: doc.name }).frameLocator('iframe')
  await expect(frame.locator('body')).toContainText('Закон Гука')
 })
 
-test('Word and other files are placed on the board as cards', async ({ page }) => {
+test('Word opens as a page on the board and other files stay cards', async ({ page }) => {
  await page.goto('/board')
  await expect(page.locator('.tl-canvas')).toBeVisible()
  const input = page.locator('input[type=file]')
 
  await input.setInputFiles({ name: 'Задачи.docx', mimeType: docxType, buffer: await wordDocument('Второй закон Ньютона') })
- const word = page.locator('[data-shape-type=pdf]', { hasText: 'Задачи.docx' })
- await expect(word).toContainText('DOCX')
- await expect(word).toContainText('Дважды нажмите, чтобы открыть')
+ const word = page.locator('.board-pdf[aria-label="Задачи.docx"] canvas')
+ await expect(word).toBeVisible()
+ await expect(page.getByRole('dialog')).toHaveCount(0)
 
  const { dialog, content } = await openPreview(page, 'Задачи.docx')
  await expect(content.locator('body')).toContainText('Второй закон Ньютона')
@@ -123,7 +124,7 @@ test('Word and other files are placed on the board as cards', async ({ page }) =
  // tldraw saves the local board on a throttle.
  await page.waitForTimeout(1500)
  await page.reload()
- await expect(page.locator('[data-shape-type=pdf]', { hasText: 'Задачи.docx' })).toBeVisible()
+ await expect(word).toBeVisible()
  await expect(page.locator('[data-shape-type=pdf]', { hasText: 'данные.csv' })).toContainText('Дважды нажмите, чтобы скачать')
 })
 
@@ -183,14 +184,14 @@ test('a Word document is shown in an isolated frame without embedded HTML or ext
  await content.getByText('Контрольный текст').click()
  await page.keyboard.press('Escape')
  await expect(dialog).toHaveCount(0)
- await expect(page.locator('[data-shape-type=pdf]', { hasText: 'Отчёт.docx' })).toHaveCount(1)
+ await expect(page.locator('.board-pdf[aria-label="Отчёт.docx"] canvas')).toBeVisible()
 })
 
 test('a damaged Word file shows an explanation and a download button', async ({ page }) => {
  await page.goto('/board')
  await expect(page.locator('.tl-canvas')).toBeVisible()
  await page.locator('input[type=file]').setInputFiles({ name: 'Сломанный.docx', mimeType: docxType, buffer: Buffer.from('not a zip file') })
- await expect(page.locator('[data-shape-type=pdf]', { hasText: 'Сломанный.docx' })).toContainText('Дважды нажмите')
+ await expect(page.locator('[data-shape-type=pdf]', { hasText: 'Сломанный.docx' })).toContainText('Не удалось открыть Word')
  await page.getByTitle('Открыть документ').click()
  const dialog = page.getByRole('dialog', { name: 'Сломанный.docx' })
  await expect(dialog.getByRole('alert')).toContainText('Не удалось открыть документ')
@@ -204,14 +205,108 @@ test('a Word file shared by another participant opens in the same isolated viewe
  const a = await first.newPage(), b = await second.newPage()
  await a.goto('/board')
  await expect(a.locator('.tl-canvas')).toBeVisible()
- await a.locator('input[type=file]').setInputFiles({ name: 'Общий.docx', mimeType: docxType, buffer: await wordDocument('Текст от преподавателя') })
- await expect(a.locator('[data-shape-type=pdf]', { hasText: 'Общий.docx' })).toContainText('Дважды нажмите, чтобы открыть')
+ await a.locator('input[type=file]').setInputFiles({ name: 'Общий.docx', mimeType: docxType, buffer: await wordDocument({text:'Текст от преподавателя',nextPage:'Второй лист'}) })
+ await expect(a.locator('.board-pdf[aria-label="Общий.docx"] canvas')).toBeVisible()
+ await a.getByTitle('Следующая страница').click()
+ await expect(a.locator('.board-pdf canvas')).toHaveAttribute('aria-label', 'Общий.docx, страница 2')
  await a.getByRole('button', { name: 'Локальная комната' }).click()
  await expect(a.getByText('Комната на этом компьютере')).toBeVisible()
  await b.goto(a.url())
- await expect(b.locator('[data-shape-type=pdf]', { hasText: 'Общий.docx' })).toBeVisible()
+ await expect(b.locator('.board-pdf[aria-label="Общий.docx"] canvas')).toBeVisible()
+ await expect(b.locator('.board-pdf canvas')).toHaveAttribute('aria-label', 'Общий.docx, страница 2')
  const { content } = await openPreview(b, 'Общий.docx')
  await expect(content.locator('body')).toContainText('Текст от преподавателя')
+ await b.getByTitle('Закрыть', {exact:true}).click()
+ await b.getByTitle('Предыдущая страница').click()
+ await expect(a.locator('.board-pdf:visible canvas')).toHaveAttribute('aria-label', 'Общий.docx, страница 1')
  await first.close()
  await second.close()
+})
+
+test('Word pages render text and images and support paging, cropping, cards and original download', async ({page}) => {
+ await page.addInitScript(() => { if (window === top) localStorage.setItem('physics-board-initialized-v1', '1') })
+ await page.goto('/board')
+ await expect(page.locator('.tl-canvas')).toBeVisible()
+ const buffer = await wordDocument({ text: 'Измерения', picture: true, table: [['Масса', '2 кг']], nextPage: 'Ускорение' })
+ await page.locator('input[type=file]').setInputFiles({ name: 'Опыт.docx', mimeType: docxType, buffer })
+ const toolbar = page.getByRole('toolbar', { name: 'Действия с Опыт.docx' })
+ const canvas = page.locator('.board-pdf canvas')
+ const ink = () => canvas.evaluate((el:HTMLCanvasElement) => {
+  const pixels = el.getContext('2d')!.getImageData(0,0,el.width,el.height).data
+  let dark = 0, red = 0
+  for(let i=0; i<pixels.length; i+=4) {
+   if (pixels[i+3] && pixels[i]<100) dark++
+   if (pixels[i]>200 && pixels[i+1]<50) red++
+  }
+  return {dark,red}
+ })
+ await expect(canvas).toBeVisible()
+ await expect(toolbar).toContainText('1 / 2')
+ expect((await ink()).red).toBeGreaterThan(500)
+ expect((await ink()).dark).toBeGreaterThan(300)
+ await toolbar.getByTitle('Следующая страница').click()
+ await expect(canvas).toBeVisible()
+ await expect(toolbar).toContainText('2 / 2')
+ expect((await ink()).red).toBe(0)
+ expect((await ink()).dark).toBeGreaterThan(100)
+ await toolbar.getByTitle('Показать карточку Word').click()
+ await expect(page.locator('.board-pdf-card')).toContainText('DOCX')
+ await expect(canvas).toBeHidden()
+ await toolbar.getByTitle('Показать страницу Word').click()
+ await expect(canvas).toBeVisible()
+ const download = page.waitForEvent('download')
+ await toolbar.getByTitle('Скачать Word').click()
+ expect((await download).suggestedFilename()).toBe('Опыт.docx')
+ await toolbar.getByTitle('Вырезать фрагмент').click()
+ const box = (await canvas.boundingBox())!
+ await page.mouse.move(box.x+20,box.y+40)
+ await page.mouse.down()
+ await page.mouse.move(box.x+box.width*0.8,box.y+200,{steps:5})
+ await page.mouse.up()
+ await page.getByRole('button', {name:'На доску',exact:true}).click()
+ await expect(page.locator('img.tl-image')).toHaveCount(1)
+})
+
+test('long Word text without hard page breaks flows onto multiple pages', async ({page}) => {
+ await page.goto('/board')
+ await expect(page.locator('.tl-canvas')).toBeVisible()
+ const buffer = await wordDocument({ text: 'Условия', paragraphs: Array.from({length:130}, (_, i) => 'Задача ' + (i+1)) })
+ await page.locator('input[type=file]').setInputFiles({ name:'Сборник.docx', mimeType: docxType, buffer })
+ const toolbar = page.getByRole('toolbar', {name: 'Действия с Сборник.docx'})
+ await expect(toolbar.getByTitle('Следующая страница')).toBeEnabled()
+ await toolbar.getByTitle('Следующая страница').click()
+ await expect(page.locator('.board-pdf canvas')).toBeVisible()
+ await expect(toolbar).toContainText('2 / ')
+ await page.getByRole('link', {name:'Мои доски'}).click()
+ await expect(page).toHaveURL(/\/$/)
+ await page.goBack()
+ await expect(page.locator('.board-pdf canvas')).toHaveAttribute('aria-label', 'Сборник.docx, страница 2')
+ await expect(page.locator('.board-pdf canvas')).toBeVisible()
+})
+
+test('a legacy compact Word card expands to a resizable page on double click', async ({page}) => {
+ await page.goto('/board')
+ await expect(page.locator('.tl-canvas')).toBeVisible()
+ const buffer = await wordDocument('Сохранённая карточка')
+ await page.locator('input[type=file]').setInputFiles({ name:'Урок.docx', mimeType: docxType, buffer })
+ const canvas = page.locator('.board-pdf canvas')
+ await expect(canvas).toBeVisible()
+ await page.evaluate(() => {
+  const editor = (window as unknown as UploadWindow).testEditor
+  editor.updateShape({ id:editor.getOnlySelectedShapeId()!, type:'pdf', props:{compact:true,h:66} })
+ })
+ const card = page.locator('.board-pdf-card')
+ await expect(card).toBeVisible()
+ const rect = (await card.boundingBox())!
+ await page.mouse.dblclick(rect.x+rect.width/2, rect.y+rect.height/2)
+ await expect(canvas).toBeVisible()
+ const box = (await canvas.boundingBox())!
+ expect(box.height).toBeGreaterThan(box.width)
+ const handle = (await page.getByTestId('selection.resize.bottom-right').boundingBox())!
+ await page.mouse.move(handle.x + handle.width/2, handle.y + handle.height/2)
+ await page.mouse.down()
+ await page.mouse.move(handle.x + 52, handle.y + 72, {steps:6})
+ await page.mouse.up()
+ await expect.poll(async () => (await canvas.boundingBox())!.width).toBeGreaterThan(box.width+20)
+ await expect(page.getByRole('dialog')).toHaveCount(0)
 })
