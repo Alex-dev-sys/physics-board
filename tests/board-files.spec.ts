@@ -5,7 +5,9 @@ import { docxType, wordDocument } from './docx-fixture'
 const tracker = 'http://127.0.0.1:5999/tracker.png'
 
 type UploadWindow = Window & { testEditor: Editor; finishUpload: (fail: boolean) => void }
-async function holdUpload(page: Page) {
+async function holdUpload(page: Page, attachment: { name: string; mimeType: string; buffer: Buffer } = {
+ name: 'опыт.csv', mimeType: 'text/csv', buffer: Buffer.from('t,v\n1,2'),
+}) {
  await page.goto('/board')
  await expect(page.locator('.tl-canvas')).toBeVisible()
  await page.evaluate(() => {
@@ -16,13 +18,13 @@ async function holdUpload(page: Page) {
    w.finishUpload = fail => fail ? reject(new Error('Simulated upload failure')) : resolve(upload(...args))
   })
  })
- await page.locator('input[type=file]').setInputFiles({ name: 'опыт.csv', mimeType: 'text/csv', buffer: Buffer.from('t,v\n1,2') })
+ await page.locator('input[type=file]').setInputFiles(attachment)
  await expect(page.getByText('Сохранение файлов…')).toBeVisible()
  await expect(page.getByTitle('Поделиться')).toBeDisabled()
 }
 
-async function selectFileCard(page: Page) {
- const card = page.locator('[data-shape-type=pdf]', { hasText: 'опыт.csv' })
+async function selectFileCard(page: Page, name = 'опыт.csv') {
+ const card = page.locator('[data-shape-type=pdf]', { hasText: name })
  await expect(card).toBeVisible()
  // tldraw receives pointer events on the canvas overlay.
  const box = (await card.boundingBox())!
@@ -66,6 +68,30 @@ async function openPreview(page: Page, name: string) {
  await expect(dialog.locator('iframe')).toHaveAttribute('data-state', 'ready')
  return { dialog, content: dialog.frameLocator('iframe') }
 }
+
+test('a failed DOCX can be reattached in place after reopening the board', async ({ page }) => {
+ const doc = { name: 'Упражнения.docx', mimeType: docxType, buffer: await wordDocument('Закон Гука') }
+ await holdUpload(page, doc)
+ await page.evaluate(() => (window as unknown as UploadWindow).finishUpload(true))
+ const card = page.locator('[data-shape-type=pdf]')
+ await expect(card).toContainText('Не удалось загрузить файл')
+ const id = await card.getAttribute('data-shape-id')
+ await page.getByRole('link', { name: 'Мои доски' }).click()
+ await page.getByRole('button', { name: 'Выйти без этих файлов' }).click()
+ await expect(page).toHaveURL(/\/$/)
+ await page.goBack()
+ await selectFileCard(page, doc.name)
+ const chooser = page.waitForEvent('filechooser')
+ await page.getByRole('button', { name: 'Выбрать файл заново' }).click()
+ await (await chooser).setFiles(doc)
+ await expect(card).toHaveCount(1)
+ await expect(card).toHaveAttribute('data-shape-id', id!)
+ await expect(card).toContainText('Дважды нажмите, чтобы открыть')
+ await expect(page.getByTitle('Поделиться')).toBeEnabled()
+ await page.getByTitle('Открыть документ').click()
+ const frame = page.getByRole('dialog', { name: doc.name }).frameLocator('iframe')
+ await expect(frame.locator('body')).toContainText('Закон Гука')
+})
 
 test('Word and other files are placed on the board as cards', async ({ page }) => {
  await page.goto('/board')

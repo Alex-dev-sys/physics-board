@@ -68,7 +68,10 @@ export async function uploadRoomMaterial(roomId:string, file:Blob, client:Supaba
   const extension=extensions[file.type]??'bin'
   const contentType=extensions[file.type]?file.type:'application/octet-stream'
   const path=`${roomId}/${crypto.randomUUID()}.${extension}`
-  const { error }=await client.storage.from(bucket).upload(path,file,{contentType,upsert:false})
+  // The Storage SDK puts Blobs into FormData. The browser uses the Blob's
+  // own MIME type for that part, ignoring the upload option for raw bodies.
+  const body=extension==='bin'?file.slice(0,file.size,contentType):file
+  const { error }=await client.storage.from(bucket).upload(path,body,{contentType,upsert:false})
   if(error)throw new Error('Не удалось загрузить файл')
   return path
 }

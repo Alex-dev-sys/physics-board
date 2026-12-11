@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef, useState, type PointerEvent } from 'react'
+import { createContext, useContext, useEffect, useRef, useState, type PointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronLeft, ChevronRight, Copy, Download, Eye, File as FileIcon, FileText, Link2, LoaderCircle, MoreHorizontal, PanelTop, Scan, Trash2, X } from 'lucide-react'
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
@@ -85,6 +85,7 @@ export class PdfShapeUtil extends BaseBoxShapeUtil<PdfShape> {
 
 export const pdfShapeUtils = [PdfShapeUtil]
 const openFileEvent = 'board-file-open'
+export const FileUploadScope = createContext('board')
 
 /** Place a PDF as a page, or any other file as a card that can be opened and downloaded. */
 export async function addFileToBoard(editor: Editor, file: File, center: VecLike, scope = 'board') {
@@ -102,10 +103,14 @@ export async function addFileToBoard(editor: Editor, file: File, center: VecLike
   editor.setCurrentTool('select').select(id)
  })
  if (!editor.getShape(id)) return
+ await uploadCard(editor, asset, file, scope)
+}
+
+async function uploadCard(editor: Editor, asset: ReturnType<typeof createFileAsset>, file: File, scope: string) {
  // The upload counts as pending until the file's address is on the board.
  const upload = (async () => {
   try {
-   const source = !pdf || file.type === pdfMimeType ? file : new File([file], file.name, { type: pdfMimeType })
+   const source = !isPdfAsset(asset) || file.type === pdfMimeType ? file : new File([file], file.name, { type: pdfMimeType })
    const { src } = await editor.uploadAsset(asset, source)
    if (!editor.isDisposed && editor.getAsset(asset.id)) editor.updateAssets([{ ...asset, props: { ...asset.props, src } }])
   } catch {
@@ -159,6 +164,7 @@ function formatSize(bytes: unknown) {
 
 function OtherFileOnBoard({ shape }: { shape: PdfShape }) {
  const editor = useEditor()
+ const scope = useContext(FileUploadScope)
  const { id, props: { assetId, w } } = shape
  const asset = useValue('file asset', () => editor.getAsset(assetId), [editor, assetId])
  const selected = useValue('file selection', () => editor.getOnlySelectedShapeId() === id && editor.getCurrentToolId() === 'select', [editor, id])
@@ -169,6 +175,18 @@ function OtherFileOnBoard({ shape }: { shape: PdfShape }) {
  const extension = (/\.([a-z0-9]{1,5})$/i.exec(name)?.[1] ?? 'файл').toUpperCase()
  const canPreview = isDocxAsset(asset)
  const status = !file ? 'Файл недоступен' : file.meta.uploadFailed ? 'Не удалось загрузить файл' : !file.props.src ? 'Загружается…' : ''
+ const retry = async (source: File) => {
+  if (editor.isDisposed || editor.getIsReadonly() || !editor.getAsset(assetId)?.meta.uploadFailed) return
+  if (isPdfFile(source) || source.type.startsWith('image/') || (canPreview && !/\.docx$/i.test(source.name))) {
+   setMessage(canPreview ? 'Выберите документ DOCX' : 'Выберите файл того же типа')
+   return
+  }
+  setMessage('')
+  const replacement = { ...createFileAsset(source), id: assetId }
+  editor.updateAssets([replacement])
+  try { await uploadCard(editor, replacement, source, scope) }
+  catch { setMessage('Загрузка не удалась. Проверьте соединение и размер файла.') }
+ }
  const open = () => {
   if (!file?.props.src) return
   if (canPreview) setPreviewing(true)
@@ -197,6 +215,7 @@ function OtherFileOnBoard({ shape }: { shape: PdfShape }) {
    {status === 'Загружается…' && <LoaderCircle className="board-pdf-spinner" size={20} aria-hidden="true"/>}
   </div>
   {selected && <FileToolbar shapeId={id} name={name} canOpen={canPreview && !!file?.props.src} canDownload={!!file?.props.src} message={message}
+   retry={file?.meta.uploadFailed ? retry : undefined}
    open={() => setPreviewing(true)} download={() => void download()}
    copyLink={() => void copyShapeLink(editor, id).then(() => setMessage('Ссылка скопирована'), () => setMessage('Не удалось скопировать ссылку'))}
    duplicate={() => editor.duplicateShapes([id], { x: 24, y: 24 })} remove={() => editor.deleteShapes([id])}/>}
@@ -220,11 +239,13 @@ function useToolbarPosition(shapeId: PdfShape['id'], compact: boolean) {
  }, [editor, shapeId, compact])
 }
 
-function FileToolbar({ shapeId, name, canOpen, canDownload, message, open, download, copyLink, duplicate, remove }: {
+function FileToolbar({ shapeId, name, canOpen, canDownload, message, open, download, copyLink, duplicate, remove, retry }: {
  shapeId: PdfShape['id']; name: string; canOpen: boolean; canDownload: boolean; message: string;
  open: () => void; download: () => void; copyLink: () => void; duplicate: () => void; remove: () => void;
+ retry?: (source: File) => Promise<void>
 }) {
  const editor = useEditor()
+ const picker = useRef<HTMLInputElement>(null)
  const readonly = useValue('file read only', () => editor.getIsReadonly(), [editor])
  const position = useToolbarPosition(shapeId, true)
  if (!position) return null
@@ -239,6 +260,14 @@ function FileToolbar({ shapeId, name, canOpen, canDownload, message, open, downl
     <button title="Удалить файл" disabled={readonly} onClick={remove}><Trash2 size={17}/></button>
    </div>
   </div>
+  {retry && !readonly && <div className="board-pdf-action">
+   <input type="file" hidden ref={picker} accept={/\.docx$/i.test(name) ? '.docx' : undefined} onChange={event => {
+    const source = event.target.files?.[0]
+    event.target.value = ''
+    if (source) void retry(source)
+   }}/>
+   <button onClick={() => picker.current?.click()}>Выбрать файл заново</button>
+  </div>}
   {message && <span className="board-pdf-action" role="status">{message}</span>}
  </div>, editor.getContainer())
 }

@@ -3,7 +3,7 @@ import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import { Tldraw, Editor, createShapesForAssets, DEFAULT_MAX_ASSET_SIZE, react as reactToState, useEditor, useValue, type TLGridProps, type TLRecord } from 'tldraw'
-import { addFileToBoard } from './pdf-shape'
+import { addFileToBoard, FileUploadScope } from './pdf-shape'
 import { boardShapeUtils } from './board-shapes'
 import { isBoardFile, isFileAsset, isPdfFile, removeUnusedPdfAssets } from './pdf-assets'
 import { PixelEraser } from './pixel-eraser'
@@ -516,12 +516,14 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
   return()=>window.removeEventListener('beforeunload',warn)
  },[boardUploads.length])
  return <main className="workspace" data-background={background} data-grid={grid ? "visible" : "hidden"} data-grid-style={gridStyle} onDragEnter={e=>{e.preventDefault();dragDepth.current++;setDragging(true)}} onDragOver={e=>e.preventDefault()} onDragLeave={e=>{e.preventDefault();dragDepth.current--;if(dragDepth.current<=0){dragDepth.current=0;setDragging(false)}}} onDropCapture={e=>{dragDepth.current=0;setDragging(false);if(readonly){e.preventDefault();e.stopPropagation();return}if(!Array.from(e.dataTransfer.files).some(isBoardFile))return;e.preventDefault();e.stopPropagation();addFiles(e.dataTransfer.files,{x:e.clientX,y:e.clientY})}} onDrop={e=>{e.preventDefault();if(e.dataTransfer.files.length)addFiles(e.dataTransfer.files)}}>
+  <FileUploadScope.Provider value={boardScope}>
   <div className="canvas" ref={canvasContainer}>
    {(!room&&!cloudToken||personalEditor.current)&&<div className="personal-canvas" inert={!!(room||cloudToken)} style={{visibility:room||cloudToken?'hidden':undefined}}>
     <Tldraw licenseKey={process.env.NEXT_PUBLIC_TLDRAW_LICENSE_KEY} hideUi components={canvasComponents} persistenceKey={persistenceKey} shapeUtils={boardShapeUtils} onMount={mountPersonal}/>
    </div>}
    {cloudToken?<CloudCanvas key={cloudToken} token={cloudToken} onMount={mount} components={canvasComponents} onStatus={cloudState} onReady={cloudReady} onMaterials={receiveMaterials} onConflicts={setConflicts} onAccess={(room,role)=>setCloudAccess(role?{room,role}:null)}/>:room?<SyncCanvas token={room} onMount={mount} components={canvasComponents}/>:null}
   </div>
+  </FileUploadScope.Provider>
   <header className="topbar">
    <Link href="/" className="brand-icon" title="Мои доски" aria-label="Мои доски" onNavigate={event=>{event.preventDefault();void leave('workspace')}}>φ</Link>
    <div className="board-name">
