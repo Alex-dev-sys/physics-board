@@ -72,3 +72,34 @@ export async function wordDocument(fixture: WordFixture | string): Promise<Buffe
 }
 
 export const docxType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+
+// Word can record a manual break and then a saved layout hint in the next
+// paragraph. A standalone hint later in the same document is still needed.
+export async function mixedWordPages(): Promise<Buffer> {
+ const zip = await JSZip.loadAsync(await wordDocument(''))
+ const hard = '<w:br w:type="page"/>', hint = '<w:lastRenderedPageBreak/>'
+ const xml = [
+  '<w:p><w:r><w:t>Первый лист</w:t>' + hard + '</w:r></w:p>',
+  '<w:p><w:r>' + hint + '<w:t>Второй лист</w:t></w:r></w:p>',
+  '<w:p><w:r>' + hint + '<w:t>Третий лист</w:t>' + hard + '</w:r>' +
+   '<w:r>' + hint + '<w:t>Четвёртый лист</w:t>' + hard + hint + '<w:t>Пятый лист</w:t></w:r></w:p>',
+  '<w:p><w:r><w:ptab w:alignment="right" w:leader="dot"/><w:t>5</w:t></w:r></w:p>',
+  '<w:p><w:r><w:drawing><wp:inline><wp:extent cx="4000500" cy="1905000"/><a:graphic><a:graphicData>' +
+   '<c:chart r:id="chart"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>',
+  '<w:sectPr><w:headerReference w:type="default" r:id="header"/></w:sectPr>',
+ ]
+ const chart = 'http://schemas.openxmlformats.org/drawingml/2006/chart'
+ zip.file('word/document.xml', `<w:document ${namespaces} xmlns:c="${chart}"><w:body>${xml.join('')}</w:body></w:document>`)
+ zip.file('word/header1.xml', `<w:hdr ${namespaces}><w:p>` +
+  '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PAGE</w:instrText></w:r>' +
+  '<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>2</w:t></w:r>' +
+  '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:hdr>')
+ zip.file('word/charts/chart1.xml', `<c:chartSpace xmlns:c="${chart}"><c:chart><c:plotArea><c:pieChart><c:ser>` +
+  '<c:val><c:numLit><c:pt idx="0"><c:v>3</c:v></c:pt><c:pt idx="1"><c:v>1</c:v></c:pt></c:numLit></c:val>' +
+  '</c:ser><c:dLbls><c:showPercent val="1"/></c:dLbls></c:pieChart></c:plotArea></c:chart></c:chartSpace>')
+ const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+ zip.file('word/_rels/document.xml.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+  `<Relationship Id="header" Type="${rel}/header" Target="header1.xml"/>` +
+  `<Relationship Id="chart" Type="${rel}/chart" Target="charts/chart1.xml"/></Relationships>`)
+ return zip.generateAsync({ type: 'nodebuffer' })
+}

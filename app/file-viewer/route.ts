@@ -35,6 +35,7 @@ export function GET(request: Request) {
 <div id="document"></div>
 <script src="/docx-viewer/vendor/jszip.min.js"></script>
 <script src="/docx-viewer/vendor/docx-preview.min.js"></script>
+<script src="/docx-viewer/word-extras.js"></script>
 <script src="/docx-viewer/viewer.js"></script>
 </body>
 </html>`

@@ -32,18 +32,130 @@
   if (entries > maxEntries || unpacked > maxUnpackedBytes) throw new Error('too-large')
  }
 
- function render(bytes, inline) {
-  return window.JSZip.loadAsync(bytes).then(function (zip) {
-   checkArchive(zip)
-   return window.docx.renderAsync(bytes, body, undefined, {
-    inWrapper: true,
-    ignoreLastRenderedPageBreak: !inline,
-    useBase64URL: inline,
-    breakPages: true,
-    // Embedded HTML would run in a frame of its own; it is not shown.
-    renderAltChunks: false,
-   })
-  })
+ // Word often writes both a manual break and a lastRenderedPageBreak at
+ // the next line. Keep standalone layout hints, even in mixed documents.
+ // docx-preview only splits once per paragraph, so end each fragment with
+ // its own break run. This also keeps the text preceding a break in place.
+ function normalizeBreaks(root) {
+  const blocks = []
+  let atBoundary = true
+  let previousSection
+  function inheritHeaders(props) {
+   if (!props) return
+   if (previousSection) {
+    props.headerRefs ??= previousSection.headerRefs
+    props.footerRefs ??= previousSection.footerRefs
+   }
+   previousSection = props
+  }
+  const breakRun = () => ({ type: 'run', children: [{ type: 'break', break: 'page' }] })
+  for (const block of root.children) {
+   if (block.type !== 'paragraph') {
+    blocks.push(block)
+    atBoundary = false
+    continue
+   }
+   inheritHeaders(block.sectionProps)
+   const paragraph = { ...block, children: [] }
+   let split = false
+   if (paragraph.pageBreakBefore) {
+    paragraph.pageBreakBefore = !atBoundary
+    atBoundary = true
+   }
+   for (const run of block.children) {
+    if (run.type !== 'run') {
+     paragraph.children.push(run)
+     if (run.children?.length) atBoundary = false
+     continue
+    }
+    let items = []
+    for (const item of run.children) {
+     if (item.type !== 'break' || (item.break !== 'page' && item.break !== 'lastRenderedPageBreak')) {
+      items.push(item)
+      if (!run.fieldRun && (item.type !== 'text' || item.text.trim())) atBoundary = false
+      continue
+     }
+     if (item.break === 'lastRenderedPageBreak' && atBoundary) continue
+     if (items.length) paragraph.children.push({ ...run, children: items })
+     items = []
+     if (item.break === 'lastRenderedPageBreak' && !paragraph.children.length) {
+      paragraph.pageBreakBefore = true
+     } else {
+      paragraph.children.push(breakRun())
+      blocks.push({ ...paragraph, sectionProps: undefined })
+      split = true
+      paragraph.children = []
+      paragraph.pageBreakBefore = false
+     }
+     atBoundary = true
+    }
+    if (items.length) paragraph.children.push({ ...run, children: items })
+   }
+   // A section terminator just after a manual break belongs to the page
+   // that ended. A separate empty article would push the next text down.
+   const previous = blocks.at(-1)
+   const endsSection = block.sectionProps && !block.children.length &&
+    previous?.children?.at(-1)?.children?.at(-1)?.break === 'page' && !previous.sectionProps
+   if (paragraph.children.length || (!split && !endsSection)) {
+    blocks.push(paragraph)
+   } else if (block.sectionProps) {
+    previous.sectionProps = block.sectionProps
+   }
+  }
+  inheritHeaders(root.props)
+  root.children = blocks
+ }
+
+ // Header/footer fields store the result of the last update. Reusing that
+ // value on every sheet would print the same page number throughout.
+ function markPageFields(node) {
+  if (node.type !== 'paragraph') {
+   for (const child of node.children || []) markPageFields(child)
+   return
+  }
+  let instruction = '', field
+  for (const run of node.children) {
+   for (const item of run.children || []) {
+    if (item.type === 'instruction') instruction += item.text
+    if (item.type === 'complexField') {
+     field = item.charType === 'separate' && /^\s*PAGE\b/i.test(instruction)
+     instruction = ''
+    }
+    if (field && item.type === 'text' && /^\s*\d+\s*$/.test(item.text)) {
+     run.className = 'word-page-number'
+     field = false
+    }
+   }
+  }
+ }
+
+ function numberPage(section, index) {
+  for (const field of section.querySelectorAll('.word-page-number')) {
+   field.textContent = field.textContent.replace(/\d+/, String(index))
+  }
+ }
+
+ async function render(bytes, inline) {
+  const zip = await window.JSZip.loadAsync(bytes)
+  checkArchive(zip)
+  const options = {
+   keepOrigin: true,
+   inWrapper: true,
+   ignoreLastRenderedPageBreak: false,
+   useBase64URL: inline,
+   breakPages: true,
+   // Embedded HTML would run in a frame of its own; it is not shown.
+   renderAltChunks: false,
+  }
+  const doc = await window.docx.parseAsync(bytes, options)
+  const alignReferences = await window.prepareWordExtras?.(doc, zip, options)
+  normalizeBreaks(doc.documentPart.body)
+  for (const part of doc.parts) {
+   if (part.rootElement) markPageFields(part.rootElement)
+  }
+  body.replaceChildren(...await window.docx.renderDocument(doc, options))
+  alignReferences?.(body)
+  body.querySelectorAll('.docx-wrapper > section.docx').forEach((section, i) => numberPage(section, i + 1))
  }
 
  // Word stores explicit breaks and sometimes the page breaks of its last
@@ -98,11 +210,14 @@
   canvas.width = Math.round(width * scale)
   canvas.height = Math.round(height * scale)
   const sheet = document.createElement('div')
-  sheet.style.cssText = 'background:white;overflow:hidden;width:' + width + 'px;height:' + height + 'px'
+  // Font variables and list counters are scoped to the wrapper.
+  sheet.className = 'docx-wrapper'
+  sheet.style.cssText = 'display:block;padding:0;background:white;overflow:hidden;width:' + width + 'px;height:' + height + 'px'
   for (const style of body.querySelectorAll('style')) sheet.append(style.cloneNode(true))
   const clip = document.createElement('div')
   clip.style.cssText = 'overflow:hidden;margin-top:' + margin + 'px;height:' + (end - start) + 'px'
   const copy = section.cloneNode(true)
+  numberPage(copy, index)
   copy.style.transform = 'translateY(-' + start + 'px)'
   clip.append(copy)
   sheet.append(clip)

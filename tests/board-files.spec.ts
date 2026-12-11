@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import type { Editor } from 'tldraw'
-import { docxType, wordDocument } from './docx-fixture'
+import { docxType, mixedWordPages, wordDocument } from './docx-fixture'
 
 const tracker = 'http://127.0.0.1:5999/tracker.png'
 
@@ -265,6 +265,34 @@ test('Word pages render text and images and support paging, cropping, cards and 
  await page.mouse.up()
  await page.getByRole('button', {name:'На доску',exact:true}).click()
  await expect(page.locator('img.tl-image')).toHaveCount(1)
+})
+
+test('Word keeps standalone layout breaks and merges duplicates without losing text', async ({page}) => {
+ await page.goto('/board')
+ await expect(page.locator('.tl-canvas')).toBeVisible()
+ await page.locator('input[type=file]').setInputFiles({ name: 'Главы.docx', mimeType: docxType, buffer: await mixedWordPages() })
+ const toolbar = page.getByRole('toolbar', { name: 'Действия с Главы.docx' })
+ const canvas = page.locator('.board-pdf canvas')
+ for (let i = 1; i <= 5; i++) {
+  if (i > 1) await toolbar.getByTitle('Следующая страница').click()
+  await expect(toolbar).toContainText(i + ' / 5')
+  await expect(canvas).toHaveAttribute('aria-label', 'Главы.docx, страница ' + i)
+  await expect(canvas).toBeVisible()
+ }
+ const blue = await canvas.evaluate((el: HTMLCanvasElement) => {
+  const pixels = el.getContext('2d')!.getImageData(0, 0, el.width, el.height).data
+  let count = 0
+  for (let i = 0; i < pixels.length; i += 4) if (pixels[i + 2] - pixels[i] > 90) count++
+  return count
+ })
+ expect(blue).toBeGreaterThan(1000)
+ const { content } = await openPreview(page, 'Главы.docx')
+ const sheets = content.locator('section.docx')
+ await expect(sheets).toHaveCount(5)
+ await expect(sheets.locator('header')).toHaveText(['1', '2', '3', '4', '5'])
+ await expect(sheets.locator('article')).toHaveText(['Первый лист', 'Второй лист', 'Третий лист', 'Четвёртый лист', /Пятый лист/])
+ await expect(sheets.last().locator('.word-leader')).toHaveCount(1)
+ await expect(sheets.last().locator('svg text')).toContainText(['75%', '25%'])
 })
 
 test('long Word text without hard page breaks flows onto multiple pages', async ({page}) => {
