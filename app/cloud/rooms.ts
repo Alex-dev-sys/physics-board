@@ -1,5 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import type { TLStoreSnapshot } from 'tldraw'
+import type { TLStoreSnapshot, IndexKey } from 'tldraw'
+import { DocumentRecordType, PageRecordType, TLDOCUMENT_ID } from '@tldraw/tlschema'
+import { createBoardSchema } from '../pdf-schema.mjs'
 import * as Y from 'yjs'
 import { ensureAnonymousSession, getCloudClient } from './client'
 import { publishCloudUpdate } from './publish'
@@ -29,6 +31,18 @@ export async function createCloudRoom(snapshot: TLStoreSnapshot, client: Supabas
   const { data, error } = await client.rpc('create_board_room', { p_token: token, p_snapshot: snapshot })
   if (error || typeof data !== 'string') throw new Error('Не удалось создать облачную комнату')
   return { id: data, token }
+}
+
+/** Room registration still uses the legacy 12 MiB JSON column. The real
+ * board is uploaded once, through the multipart checkpoint protocol, before
+ * the invitation is exposed. No user data belongs in this placeholder. */
+export function createPendingRoom(client = getCloudClient()) {
+ const document = DocumentRecordType.create({ id: TLDOCUMENT_ID })
+ const page = PageRecordType.create({ id: PageRecordType.createId('page'), name: 'Page 1', index: 'a1' as IndexKey })
+ return createCloudRoom({
+  store: { [document.id]: document, [page.id]: page },
+  schema: createBoardSchema().serialize(),
+ }, client)
 }
 
 export async function initializeCloudRoom(room: string, snapshot: TLStoreSnapshot, client = getCloudClient(), materials: SharedMaterial[] = []) {

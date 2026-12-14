@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
+import type { Editor } from 'tldraw'
 
 async function insert(page: Page, name: 'Формула' | 'Вектор' | 'График') {
  await page.getByRole('button', { name: 'Физика' }).click()
@@ -157,6 +158,71 @@ test('a vector shows its length, angle and projections in grid units', async ({ 
  await page.waitForTimeout(1500)
  await page.reload()
  await expect(vector).toContainText('v = 10 м/с, 53,13°')
+})
+
+/** A graph and, above it, the default vector, both selected and turned a quarter clockwise; optionally grouped first. */
+async function rotateVectorWithGraph(page: Page, group: boolean) {
+ await insert(page, 'График')
+ await insert(page, 'Вектор')
+ const vector = page.locator('[data-shape-type=vector]')
+ await expect(vector).toContainText('F = 5 Н, 53,13°')
+ await page.evaluate(grouped => {
+  const editor = (window as unknown as { testEditor: Editor }).testEditor
+  const ids = editor.getCurrentPageShapes().map(s => s.id)
+  editor.select(...ids)
+  if (grouped) editor.groupShapes(ids)
+  editor.rotateShapesBy(editor.getSelectedShapeIds(), Math.PI / 2)
+  editor.selectNone()
+ }, group)
+ return vector
+}
+
+async function expectQuarterTurn(vector: Locator) {
+ await expect(vector).toContainText('F = 5 Н, −36,87°')
+ await expect(vector).toContainText('Fₓ = 4')
+ await expect(vector).toContainText('Fᵧ = −3')
+ // The caption stays upright on the page.
+ const caption = (await vector.locator('.board-vector-caption').boundingBox())!
+ expect(caption.width).toBeGreaterThan(caption.height * 3)
+}
+
+test('a vector turned with another shape is measured along the page axes and edited there', async ({ page }) => {
+ const errors: string[] = []
+ page.on('pageerror', error => errors.push(error.message))
+ const vector = await rotateVectorWithGraph(page, false)
+ await expectQuarterTurn(vector)
+
+ await doubleClick(page, vector.locator('.board-vector-caption'))
+ const dialog = page.getByRole('dialog', { name: 'Вектор' })
+ await expect(dialog.getByLabel('Проекция на X')).toHaveValue('4')
+ await expect(dialog.getByLabel('Проекция на Y (вверх)')).toHaveValue('-3')
+ // The values typed are those on the page; the shape stores them in its own turned coordinates.
+ await dialog.getByLabel('Проекция на X').fill('0')
+ await dialog.getByLabel('Проекция на Y (вверх)').fill('5')
+ await expect(dialog.getByRole('status')).toHaveText('F = 5 Н, 90°')
+ await dialog.getByRole('button', { name: 'Сохранить' }).click()
+ await expect(vector).toContainText('F = 5 Н, 90°')
+ await expect(vector).toContainText('Fᵧ = 5')
+ await expect(vector).not.toContainText('Fₓ')
+ // The arrow on screen points straight up.
+ const arrow = (await vector.locator('line[stroke-linecap=round]').boundingBox())!
+ expect(arrow.height).toBeGreaterThan(arrow.width * 4)
+
+ await doubleClick(page, vector.locator('.board-vector-caption'))
+ await expect(dialog.getByLabel('Проекция на X')).toHaveValue('0')
+ await expect(dialog.getByLabel('Проекция на Y (вверх)')).toHaveValue('5')
+ await dialog.getByRole('button', { name: 'Отмена' }).click()
+ await undo(page)
+ await expectQuarterTurn(vector)
+ await page.waitForTimeout(1500)
+ await page.reload()
+ await expectQuarterTurn(vector)
+ expect(errors).toEqual([])
+})
+
+test('a vector in a turned group is measured along the page axes', async ({ page }) => {
+ const vector = await rotateVectorWithGraph(page, true)
+ await expectQuarterTurn(vector)
 })
 
 test('a graph plots a function, splits it at asymptotes and rejects unknown names', async ({ page }) => {

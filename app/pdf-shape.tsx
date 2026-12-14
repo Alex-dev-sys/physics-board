@@ -1,14 +1,14 @@
 'use client'
 
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronLeft, ChevronRight, Copy, Download, Eye, File as FileIcon, FileText, Link2, LoaderCircle, MoreHorizontal, PanelTop, Scan, Trash2, X } from 'lucide-react'
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
 import { AssetRecordType, BaseBoxShapeUtil, createShapeId, HTMLContainer, Rectangle2d, useEditor, useValue, type Editor, type SvgExportContext, type VecLike } from 'tldraw'
 import { createFileAsset, isDocxAsset, isFileAsset, isPdfAsset, isPdfFile, pdfMimeType, pdfWidth, type PdfShape } from './pdf-assets'
 import { pdfCardHeight, pdfShapeProps } from './pdf-schema.mjs'
-import { roomToken } from './workspace-data'
-import { trackUpload } from './pending-uploads'
+import { fileBookmark, memberRoom, roomToken } from './workspace-data'
+import { pendingUploads, subscribeUploads, trackUpload } from './pending-uploads'
 import { WordPages, maxWordBytes, wordTimeout, wordViewerPath } from './word-pages'
 import { freeScreenArea } from './board-ui/free-area'
 
@@ -172,17 +172,23 @@ async function downloadAsset(editor: Editor, assetId: PdfShape['props']['assetId
  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
 }
 
-async function copyShapeLink(editor: Editor, id: PdfShape['id']) {
+function bookmarkTitle(kind: string) {
+ const membersOnly = typeof location !== 'undefined' && (roomToken(location.hash) || memberRoom(location.hash))
+ return 'Копировать ссылку на ' + kind + (membersOnly ? ' для участников доски' : '')
+}
+
+async function copyShapeLink(editor: Editor, id: PdfShape['id'], scope: string) {
  const url = editor.createDeepLink({ to: { type: 'shapes', shapeIds: [id] }, param: 'pdf' })
- if (roomToken(url.hash) || roomToken(url.hash, 'room')) url.searchParams.delete('id')
- await navigator.clipboard.writeText(url.href)
+ const link = fileBookmark(url, scope)
+ await navigator.clipboard.writeText(link)
+ return link.includes('#member=') ? 'Ссылка скопирована. Доступна только участникам доски.' : 'Ссылка скопирована'
 }
 
 function FileOnBoard({ shape }: { shape: PdfShape }) {
  const editor = useEditor()
  const other = useValue('board file kind', () => {
   const asset = editor.getAsset(shape.props.assetId)
-  return isFileAsset(asset) && !(isDocxAsset(asset) && asset.props.src && !asset.meta.uploadFailed) && !isPdfAsset(asset)
+  return isFileAsset(asset) && (!asset.props.src || !!asset.meta.uploadFailed || (!isDocxAsset(asset) && !isPdfAsset(asset)))
  }, [editor, shape.props.assetId])
  return other ? <OtherFileOnBoard shape={shape}/> : <DocumentOnBoard shape={shape}/>
 }
@@ -205,10 +211,12 @@ function OtherFileOnBoard({ shape }: { shape: PdfShape }) {
  const name = file?.props.title || 'Файл'
  const extension = (/\.([a-z0-9]{1,5})$/i.exec(name)?.[1] ?? 'файл').toUpperCase()
  const canPreview = isDocxAsset(asset)
- const status = !file ? 'Файл недоступен' : file.meta.uploadFailed ? 'Не удалось загрузить файл' : !file.props.src ? 'Загружается…' : ''
+ const pending = useSyncExternalStore(subscribeUploads, () => pendingUploads().some(item => item.id === assetId), () => false)
+ const failed = !!file && (!!file.meta.uploadFailed || (!file.props.src && !pending))
+ const status = !file ? 'Файл недоступен' : failed ? 'Не удалось загрузить файл' : !file.props.src ? 'Загружается…' : ''
  const retry = async (source: File) => {
-  if (editor.isDisposed || editor.getIsReadonly() || !editor.getAsset(assetId)?.meta.uploadFailed) return
-  if (isPdfFile(source) || source.type.startsWith('image/') || (canPreview && !/\.docx$/i.test(source.name))) {
+  if (editor.isDisposed || editor.getIsReadonly() || !failed || editor.getAsset(assetId)?.props.src || pendingUploads().some(item => item.id === assetId)) return
+  if (isPdfFile(source) !== isPdfAsset(file) || source.type.startsWith('image/') || (canPreview && !/\.docx$/i.test(source.name))) {
    setMessage(canPreview ? 'Выберите документ DOCX' : 'Выберите файл того же типа')
    return
   }
@@ -217,8 +225,8 @@ function OtherFileOnBoard({ shape }: { shape: PdfShape }) {
   editor.updateAssets([replacement])
   try {
    await uploadCard(editor, replacement, source, scope)
-   if (!editor.isDisposed && isDocxAsset(replacement) && editor.getShape(id)) {
-    editor.updateShape<PdfShape>({ id, type: 'pdf', props: viewMode(shape, false, true) })
+   if (!editor.isDisposed && (isDocxAsset(replacement) || isPdfAsset(replacement)) && editor.getShape(id)) {
+    editor.updateShape<PdfShape>({ id, type: 'pdf', props: viewMode(shape, false, isDocxAsset(replacement)) })
    }
   }
   catch { setMessage('Загрузка не удалась. Проверьте соединение и размер файла.') }
@@ -247,9 +255,9 @@ function OtherFileOnBoard({ shape }: { shape: PdfShape }) {
    {status === 'Загружается…' && <LoaderCircle className="board-pdf-spinner" size={20} aria-hidden="true"/>}
   </div>
   {selected && <FileToolbar shapeId={id} name={name} canDownload={!!file?.props.src} message={message}
-   retry={file?.meta.uploadFailed ? retry : undefined}
+   retry={failed ? retry : undefined}
    download={() => void download()}
-   copyLink={() => void copyShapeLink(editor, id).then(() => setMessage('Ссылка скопирована'), () => setMessage('Не удалось скопировать ссылку'))}
+   copyLink={() => void copyShapeLink(editor, id, scope).then(setMessage, () => setMessage('Не удалось скопировать ссылку'))}
    duplicate={() => editor.duplicateShapes([id], { x: 24, y: 24 })} remove={() => editor.deleteShapes([id])}/>}
  </HTMLContainer>
 }
@@ -286,7 +294,7 @@ function FileToolbar({ shapeId, name, canDownload, message, download, copyLink, 
    <span className="board-pdf-title" title={name}>{name}</span>
    <div className="board-pdf-tools">
     <button title="Скачать файл" disabled={!canDownload} onClick={download}><Download size={18}/></button>
-    <button title="Копировать ссылку на файл" onClick={copyLink}><Link2 size={18}/></button>
+    <button title={bookmarkTitle('файл')} disabled={!canDownload} onClick={copyLink}><Link2 size={18}/></button>
     <button title="Дублировать" disabled={readonly} onClick={duplicate}><Copy size={17}/></button>
     <button title="Удалить файл" disabled={readonly} onClick={remove}><Trash2 size={17}/></button>
    </div>
@@ -449,6 +457,7 @@ function FileCardSvg({ w, h, name, note }: { w: number; h: number; name: string;
 type BoardDocument = PDFDocumentProxy | WordPages
 
 function DocumentOnBoard({ shape }: { shape: PdfShape }) {
+ const scope = useContext(FileUploadScope)
  const editor = useEditor()
  const { id, props: { assetId, compact, h, w } } = shape
  const asset = useValue('PDF asset', () => editor.getAsset(assetId), [editor, assetId])
@@ -621,8 +630,7 @@ function DocumentOnBoard({ shape }: { shape: PdfShape }) {
  }
  const copyLink = async () => {
   try {
-   await copyShapeLink(editor, id)
-   setActionMessage('Ссылка скопирована')
+   setActionMessage(await copyShapeLink(editor, id, scope))
   } catch {
    setActionMessage('Не удалось скопировать ссылку')
   }
@@ -694,7 +702,7 @@ function PdfToolbar({ shapeId, name, compact, page, pages, ready, busy, cropping
     <button title="Вырезать фрагмент" aria-pressed={cropping} disabled={readonly || !ready} onClick={toggleCrop}><Scan size={18}/></button>
     {openWord && <button title="Открыть документ" onClick={openWord}><Eye size={17}/></button>}
     <button title={'Скачать ' + kind} disabled={!canDownload} onClick={download}><Download size={18}/></button>
-    <button title={'Копировать ссылку на ' + kind} onClick={copyLink}><Link2 size={18}/></button>
+    <button title={bookmarkTitle(kind)} disabled={!canDownload} onClick={copyLink}><Link2 size={18}/></button>
     <button title={'Действия с ' + kind} disabled={readonly} aria-expanded={menu} onClick={() => setMenu(!menu)}><MoreHorizontal size={18}/></button>
    </div>
   </div>

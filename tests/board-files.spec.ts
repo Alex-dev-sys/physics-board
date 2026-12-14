@@ -44,6 +44,42 @@ test('a slow file blocks sharing and navigation until its bytes are saved', asyn
  expect((await download).suggestedFilename()).toBe('опыт.csv')
 })
 
+test('a reload during upload leaves a recoverable card, not a false save', async ({ page }) => {
+ await holdUpload(page)
+ await page.waitForTimeout(1800)
+ await page.reload()
+ await selectFileCard(page)
+ await expect(page.locator('.board-status')).toHaveText('Не все файлы загружены')
+ await expect(page.getByTitle('Поделиться')).toBeDisabled()
+ const picker = page.waitForEvent('filechooser')
+ await page.getByRole('button', { name: 'Выбрать файл заново' }).click()
+ await (await picker).setFiles({ name: 'опыт.csv', mimeType: 'text/csv', buffer: Buffer.from('t,v\n1,2') })
+ await expect(page.locator('.board-status')).toHaveText('Сохранено на устройстве')
+ await expect(page.getByTitle('Поделиться')).toBeEnabled()
+ await expect(page.getByTitle('Скачать файл')).toBeEnabled()
+})
+
+test('a failed PDF can be reattached and rendered without replacing its shape', async ({ page }) => {
+ await page.setContent('<p>PDF recovery</p>')
+ const file = { name: 'test.pdf', mimeType: 'application/pdf', buffer: await page.pdf() }
+ await holdUpload(page, file)
+ await page.evaluate(() => (window as unknown as UploadWindow).finishUpload(true))
+ const card = page.locator('[data-shape-type=pdf]')
+ await expect(card).toContainText('Не удалось загрузить файл')
+ const id = await card.getAttribute('data-shape-id')
+ await page.getByRole('link', { name: 'Мои доски' }).click()
+ await page.getByRole('button', { name: 'Выйти без этих файлов' }).click()
+ await expect(page).toHaveURL(/\/$/)
+ await page.goBack()
+ await selectFileCard(page, file.name)
+ const picker = page.waitForEvent('filechooser')
+ await page.getByRole('button', { name: 'Выбрать файл заново' }).click()
+ await (await picker).setFiles(file)
+ await expect(card.locator('canvas')).toBeVisible()
+ await expect(card).toHaveAttribute('data-shape-id', id!)
+ await expect(page.getByTitle('Поделиться')).toBeEnabled()
+})
+
 test('a failed file remains visible to the exit check until the card is deleted', async ({ page }) => {
  await holdUpload(page)
  await page.evaluate(() => (window as unknown as UploadWindow).finishUpload(true))

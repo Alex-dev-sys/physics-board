@@ -35,6 +35,7 @@ export function VersionsDialog({ room, editorPath, close, notify }: { room: stri
   try { await action() } catch (error) { setProblem(error instanceof Error ? error.message : 'Не получилось') } finally { setBusy('') }
  }
  const open = (version: BoardVersion) => run('preview', async () => {
+  setCopyLink('')
   const { payload } = await readVersion(room, version.id)
   const contents = versionContents(payload, room)
   const snapshot = moveContents(contents, new Map(contents.files.map(path => [path, path]))).snapshot

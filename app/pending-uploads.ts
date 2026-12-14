@@ -9,7 +9,7 @@ export function failedCards(editor: Editor | null): string[] {
  for (const shape of editor.store.query.records('shape').get()) {
   if (shape.type !== 'pdf') continue
   const asset = editor.getAsset(shape.props.assetId)
-  if (isFileAsset(asset) && asset.meta.uploadFailed) failed.add(asset.props.title)
+  if (isFileAsset(asset) && (asset.meta.uploadFailed || (!asset.props.src && !uploads.has(asset.id)))) failed.add(asset.props.title)
  }
  return [...failed]
 }

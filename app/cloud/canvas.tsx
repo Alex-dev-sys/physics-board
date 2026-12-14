@@ -15,19 +15,12 @@ import { uuidPattern } from './wire'
 import { isFileAsset } from '../pdf-assets'
 import { boardShapeUtils } from '../board-shapes'
 import { createBoardSchema } from '../pdf-schema.mjs'
+import { commitLocalCopy } from './local-copy'
 
-/**
- * y-indexeddb writes each update in its own transaction. Transactions on the
- * same store complete in order, so when a later one completes, every edit made
- * before it is on disk.
- */
 async function confirmLocalCopy(persistence: IndexeddbPersistence) {
- const db = await (persistence as unknown as { _db: Promise<IDBDatabase> })._db
- await new Promise<void>((resolve, reject) => {
-  const transaction = db.transaction(['updates'], 'readwrite')
-  transaction.oncomplete = () => resolve()
-  transaction.onerror = transaction.onabort = () => reject(transaction.error ?? new Error('Не удалось сохранить локальную копию'))
- })
+ const db = await persistence._db
+ await persistence.whenSynced
+ await commitLocalCopy(db, Y.encodeStateAsUpdate(persistence.doc))
 }
 
 type LocalGeneration = { generation: number; name: string }
@@ -224,7 +217,11 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
      unbind = bindCloudStore(document, boardStore, { merge })
      const materials = new CloudMaterials(document, room, client, active, async () => {
       boardStore._flushHistory()
-      await confirmLocalCopy(idb!)
+      const working = idb!, baseline = baseIdb!
+      await Promise.all([confirmLocalCopy(working), confirmLocalCopy(baseline)])
+      if (disposed || working !== idb || !active.currentGeneration) throw new Error('Доска изменилась')
+      rememberGeneration(room, { generation: active.currentGeneration, name: working.name })
+      if (localGeneration(room)?.name !== working.name || cachedRoom(key) !== room) throw new Error('Локальная копия недоступна')
      })
      stopMaterials = materials.watch(items => { if (!disposed) onMaterials?.(items, materials) })
      onReady(materials)

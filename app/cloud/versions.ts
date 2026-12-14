@@ -5,7 +5,7 @@ import { getCloudClient } from './client'
 import { isSharedMaterial, type SharedMaterial } from './material-data'
 import { readCloudRecords } from './store-binding'
 import { decodeUpdate } from './wire'
-import { createCloudRoom, getRoomMaterialUrl, initializeCloudRoom, uploadRoomMaterial } from './rooms'
+import { createPendingRoom, getRoomMaterialUrl, initializeCloudRoom, uploadRoomMaterial } from './rooms'
 import { createBoardSchema } from '../pdf-schema.mjs'
 
 export type BoardVersion = { id: string; name: string; createdAt: string; revision: number; generation: number; byYou: boolean }
@@ -14,7 +14,7 @@ export const lessonVersionNames = ['До урока', 'После урока'] a
 export class VersionRequestError extends Error {
  constructor(readonly status: number, readonly reason?: string) {
   super(status === 403 ? 'История доступна только владельцу доски' :
-   reason === 'revision' ? 'Доска изменилась. Предпросмотр обновлён — проверьте его ещё раз.' :
+   reason === 'revision' ? 'Доска изменилась. Проверьте изменения и повторите действие.' :
    reason === 'limit' ? 'Сохранено слишком много версий. Удалите ненужные.' : 'Не удалось выполнить действие с версией')
  }
 }
@@ -98,8 +98,7 @@ export function moveContents(contents: ReturnType<typeof versionContents>, copie
 export async function restoreVersionAsCopy(room: string, version: string, client = getCloudClient()): Promise<{ token: string; missing: string[] }> {
  const { payload } = await readVersion(room, version, client)
  const contents = versionContents(payload, room)
- const placeholder = moveContents(contents, new Map())
- const created = await createCloudRoom(placeholder.snapshot, client)
+ const created = await createPendingRoom(client)
  const copied = new Map<string, string>()
  for (const path of contents.files) {
   try {

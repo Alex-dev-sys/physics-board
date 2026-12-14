@@ -1,5 +1,19 @@
 import { expect, test } from '@playwright/test'
 import { openMaterials } from './board-helpers'
+import { fileBookmark, invitationHref } from '../app/workspace-data'
+
+test('file bookmarks strip the invitation and never join newcomers', async ({ page }) => {
+ const token = 'a'.repeat(64), room = crypto.randomUUID()
+ const link = new URL('/board?id=default&pdf=shape#cloud=' + token, 'https://fixture.invalid')
+ expect(() => fileBookmark(new URL(link), token, { getItem: () => null })).toThrow()
+ const result = fileBookmark(link, token, { getItem: key => key === 'physics-board-room-' + token ? room : null })
+ expect(result).toBe('https://fixture.invalid/board?pdf=shape#member=' + room)
+ const path = invitationHref(result, link.origin)
+ expect(path).toBe('/board?pdf=shape#member=' + room)
+ await page.goto(path!)
+ await expect(page.getByRole('heading', { name: 'Ссылка на файл доступна участникам доски' })).toBeVisible()
+ await expect(page.locator('.tl-canvas')).toHaveCount(0)
+})
 
 test('the workspace opens the existing board and keeps new boards separate', async ({ page }) => {
  await page.goto('/')

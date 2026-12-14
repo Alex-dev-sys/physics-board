@@ -5,18 +5,18 @@ import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore }
 import { Tldraw, Editor, createShapesForAssets, DEFAULT_MAX_ASSET_SIZE, react as reactToState, useEditor, useValue, type TLGridProps, type TLRecord } from 'tldraw'
 import { addFileToBoard, FileUploadScope } from './pdf-shape'
 import { boardShapeUtils } from './board-shapes'
-import { isBoardFile, isFileAsset, isPdfFile, removeUnusedPdfAssets } from './pdf-assets'
+import { isBoardFile, isPdfFile, removeUnusedPdfAssets } from './pdf-assets'
 import { PixelEraser } from './pixel-eraser'
 import { insertPhysicsPreset, type Preset } from './physics-presets'
 import { SyncCanvas, createLocalRoom } from './sync-canvas'
 import { CloudCanvas, prepareCloudSnapshot } from './cloud/canvas'
-import { createCloudRoom, initializeCloudRoom } from './cloud/rooms'
+import { createPendingRoom, initializeCloudRoom } from './cloud/rooms'
 import { materialTypes } from './cloud/material-data'
 import { CloudFlushError, type CloudProblem, type CloudSyncStatus } from './cloud/update-log'
 import { failedCards, pendingUploads, settleUploads, subscribeUploads, trackUpload, type PendingUpload } from './pending-uploads'
 import { personalPersistenceKey, savePersonalCopy } from './personal-copy'
 import type { CloudMaterials, SharedMaterial } from './cloud/materials'
-import { boardHref, defaultBoard, defaultBoardId, editorPath, markBoardOpened, readBoard, readProfileName, roomToken, sharedBoardTitle, type WorkspaceBoard } from './workspace-data'
+import { boardHref, defaultBoard, defaultBoardId, editorPath, markBoardOpened, memberRoom, memberToken, readBoard, readProfileName, roomToken, sharedBoardTitle, type WorkspaceBoard } from './workspace-data'
 import { watchPersonalBoard } from './personal-board-persistence'
 import { ArrowLeft, Eye, FileDown, History, Link2, Minus, Plus, Redo2, Undo2, Upload, Users } from 'lucide-react'
 import { ExportDialog } from './board-ui/export-dialog'
@@ -55,6 +55,16 @@ export default function BoardRoute(){
   window.addEventListener('hashchange', followFragment)
   return () => window.removeEventListener('hashchange', followFragment)
  }, [])
+ const member = memberRoom(fragment)
+ if (member) {
+  const token = memberToken(member)
+  if (!token) return <main className="board-unavailable">
+   <h1>Ссылка на файл доступна участникам доски</h1>
+   <p>Откройте приглашение от владельца в этом браузере, затем вернитесь к файлу.</p>
+   <Link href="/">Мои доски</Link>
+  </main>
+  return <Board key={fragment} memberInvite={token} personalBoard={readBoard(defaultBoardId) ?? defaultBoard}/>
+ }
  if (board?.kind === 'personal') return <Board key={board.id + fragment} personalBoard={board}/>
  if (roomToken(fragment) || process.env.NODE_ENV === 'development' && roomToken(fragment, 'room')) {
   return <Board key={defaultBoardId + fragment} personalBoard={readBoard(defaultBoardId) ?? defaultBoard}/>
@@ -65,12 +75,12 @@ export default function BoardRoute(){
  </main>
 }
 
-function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
+function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;memberInvite?:string}){
  const router = useRouter()
  const persistenceKey = personalPersistenceKey(personalBoard.id)
  const [editor,setEditor]=useState<Editor|null>(null), [active,setActive]=useState('select'), [background,setBackground]=useState('dark'), [menu,setMenu]=useState<string|null>(null), [grid,setGrid]=useState(true), [panel,setPanel]=useState(initialPanelOpen), [media,setMedia]=useState<Media[]>([]), [dragging,setDragging]=useState(false), [notice,setNotice]=useState(''), [creatingRoom,setCreatingRoom]=useState(false)
  const [room,setRoom]=useState(()=>process.env.NODE_ENV === 'development' ? roomToken(location.hash, 'room') : null)
- const [cloudToken,setCloudToken]=useState(()=>roomToken(location.hash)), [cloudStatus,setCloudStatus]=useState<CloudSyncStatus|'loading'|'failed'>('loading'), [shareOpen,setShareOpen]=useState(false)
+ const [cloudToken,setCloudToken]=useState(()=>memberInvite??roomToken(location.hash)), [cloudStatus,setCloudStatus]=useState<CloudSyncStatus|'loading'|'failed'>('loading'), [shareOpen,setShareOpen]=useState(false)
  const [exportOpen,setExportOpen]=useState(false), closeExport=useCallback(()=>setExportOpen(false),[])
  const [historyOpen,setHistoryOpen]=useState(false)
  const [conflicts,setConflicts]=useState<TLRecord[]|null>(null)
@@ -88,7 +98,7 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
  const allUploads=useSyncExternalStore(subscribeUploads,()=>pendingUploads(),()=>noUploads)
  const boardScope=cloudToken??room??persistenceKey
  const boardUploads=allUploads.filter(upload=>upload.scope===boardScope)
- const failedFiles=useValue('failed board files',()=>failedCards(editor),[editor])
+ const failedFiles=useValue('failed board files',()=>failedCards(editor),[editor,allUploads])
  const hasFailedFiles=failedFiles.length>0||media.some(item=>item.scope===boardScope&&item.upload==='failed')
  const canvasContainer=useRef<HTMLDivElement>(null)
  const retryMissingMaterials=useRef<(()=>void)|null>(null)
@@ -373,12 +383,10 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
   try{
    const original=structuredClone(editor.store.getStoreSnapshot())
    removeUnusedPdfAssets(original)
-   const initial=structuredClone(original)
-   for(const record of Object.values(initial.store)){
+   for(const record of Object.values(original.store)){
     if(record.typeName==='asset'&&record.type==='video')throw new Error('Перенос видео в облачную комнату пока не поддерживается')
-    if(record.typeName==='asset'&&(record.type==='image'||isFileAsset(record)))record.props.src=null
    }
-   const created=await createCloudRoom(initial)
+   const created=await createPendingRoom()
    const snapshot=await prepareCloudSnapshot(editor,created.id,original)
    await initializeCloudRoom(created.id,snapshot)
    pendingCloudShare.current=true
@@ -417,7 +425,7 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
  }
  const cloudState=(status:CloudSyncStatus|'loading'|'failed')=>{setCloudStatus(status);if(status==='failed'){setCreatingRoom(false);pendingCloudShare.current=false}}
  const uploadingFiles=boardUploads.length>0||media.some(item=>item.scope===boardScope&&item.upload==='uploading')
- const cloudLabel=cloudStatus==='saved'?(uploadingFiles?'Загрузка файлов…':'Сохранено в облаке'):cloudStatus==='syncing'?'Сохранение…':cloudStatus==='offline'?'Нет соединения · правки на устройстве':cloudStatus==='denied'?(cloudAccess?.role==='viewer'?'Только просмотр · ваши неотправленные правки в этом браузере':'Нет доступа к комнате'):cloudStatus==='too-large'?'Доска больше облачного лимита':cloudStatus==='invalid'?'Облако не приняло изменения':cloudStatus==='failed'?'Ошибка подключения':'Подключение…'
+ const cloudLabel=cloudStatus==='saved'?(uploadingFiles?'Загрузка файлов…':'Сохранено в облаке'):cloudStatus==='syncing'?'Сохранение…':cloudStatus==='offline'?'Нет соединения · ожидаем синхронизации':cloudStatus==='denied'?(cloudAccess?.role==='viewer'?'Только просмотр · ваши неотправленные правки в этом браузере':'Нет доступа к комнате'):cloudStatus==='too-large'?'Доска больше облачного лимита':cloudStatus==='invalid'?'Облако не приняло изменения':cloudStatus==='failed'?'Ошибка подключения':'Подключение…'
  const shownStatus=hasFailedFiles?'invalid':cloudToken?(cloudStatus==='saved'&&uploadingFiles?'syncing':cloudStatus):room?'local':uploadingFiles?'syncing':'saved'
  const retrySync=()=>{void materialApi.current?.flush().catch(()=>{/* The status shows what went wrong. */})}
  const saveConflicts=async()=>{
@@ -496,10 +504,12 @@ function Board({personalBoard}:{personalBoard: WorkspaceBoard}){
    files=[...new Set([...files,...failedCards(editor),...pendingUploads(scope).map(item=>item.name),...mediaRef.current.filter(item=>item.scope===scope&&item.upload).map(item=>item.name)])]
    setLeaving({target,phase:'problem',problem,files,localSaved:false})
    try{
-    if(!materialApi.current)return
+    if(!materialApi.current)throw new Error('Нет доступа к локальной копии')
     await materialApi.current.saveLocally()
     setLeaving(current=>current&&current.target===target?{...current,localSaved:true}:current)
-   }catch{/* Leaving stays unavailable until the copy is on disk. */}
+   }catch{
+    setLeaving(current=>current&&current.target===target?{...current,localFailed:true}:current)
+   }
   }finally{
    leavingBoard.current=false
   }

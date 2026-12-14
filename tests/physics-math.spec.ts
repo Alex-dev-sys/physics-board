@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { createShapeId, PageRecordType, type IndexKey } from 'tldraw'
 import { evaluate, ExpressionError, parseExpression, sampleExpression } from '../app/physics/expression'
-import { formatNumber, renderFormula, vectorCaption, vectorValues } from '../app/physics/values'
+import { formatNumber, renderFormula, rotateVector, vectorCaption, vectorValues } from '../app/physics/values'
 import { createBoardSchema } from '../app/pdf-schema.mjs'
 
 test('a vector 3 cells right and 4 up at 1 N per cell is 5 N at about 53.13°', () => {
@@ -18,6 +18,24 @@ test('a vector 3 cells right and 4 up at 1 N per cell is 5 N at about 53.13°', 
  // Pointing down and to the left.
  expect(vectorValues(-30, 0, 10, 1).angle).toBeCloseTo(180)
  expect(vectorValues(0, 40, 10, 1).angle).toBeCloseTo(-90)
+})
+
+test('a vector turned a quarter clockwise on the page is measured along the page axes', () => {
+ const values = vectorValues(30, -40, 10, 1, Math.PI / 2)
+ expect(values.fx).toBe(4)
+ expect(values.fy).toBe(-3)
+ expect(values.magnitude).toBeCloseTo(5)
+ expect(values.angle).toBeCloseTo(-36.87, 2)
+ expect(vectorCaption('F', 'Н', values)).toBe('F = 5 Н, −36,87°')
+ // Going back with the opposite angle restores the vector's own offset.
+ expect(rotateVector(40, 30, -Math.PI / 2)).toEqual({ x: 30, y: -40 })
+ // Own rotation and that of a group add up.
+ const turned = vectorValues(30, -40, 10, 1, Math.PI / 4 + Math.PI / 4)
+ expect(turned.fx).toBeCloseTo(4)
+ expect(turned.fy).toBeCloseTo(-3)
+ const any = rotateVector(12, -7, 0.3), back = rotateVector(any.x, any.y, -0.3)
+ expect(back.x).toBeCloseTo(12, 9)
+ expect(back.y).toBeCloseTo(-7, 9)
 })
 
 test('the angle of a zero vector is undefined', () => {
@@ -53,6 +71,23 @@ test('the branches of 1/x are not joined across zero', () => {
  // An undefined part leaves a gap: sqrt is not defined for negative x.
  const root = sampleExpression(parseExpression('sqrt(x)'), { xMin: -4, xMax: 4, yMin: -1, yMax: 3 }, 80)
  expect(root.every(segment => segment.every(point => point.x >= 0))).toBe(true)
+})
+
+test('checks between samples split a pole the samples miss and keep a steep line whole', () => {
+ const range = { xMin: -4, xMax: 5, yMin: -1, yMax: 1 }
+ // 0.001/x: the samples next to zero give about −0.1 and 0.2, a small change, yet the branches must not be joined.
+ const pole = sampleExpression(parseExpression('0.001/x'), range, 636)
+ expect(pole.length).toBe(2)
+ for (const segment of pole) {
+  const left = segment.some(point => point.x < 0), right = segment.some(point => point.x > 0)
+  expect(left && right).toBe(false)
+ }
+ // 1000x jumps from one sign to the other across the plot between samples, but is continuous.
+ const steep = sampleExpression(parseExpression('1000*x'), range, 636)
+ expect(steep.length).toBe(1)
+ expect(steep[0].length).toBe(637)
+ expect(steep[0][0].x).toBe(-4)
+ expect(steep[0][636].x).toBe(5)
 })
 
 test('expressions follow the usual precedence and allowed names only', () => {

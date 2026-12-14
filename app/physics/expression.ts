@@ -148,14 +148,49 @@ export function evaluate(node: Expression, x: number): number {
 export type Range = { xMin: number; xMax: number; yMin: number; yMax: number }
 export type Point = { x: number; y: number }
 
+/** Bisection steps for one pair of samples, and extra evaluations per sample for the whole curve. */
+const continuityDepth = 60
+const continuityBudget = 32
+
 /**
  * Sample the function across the range. The line is split where the function
- * is undefined and where it jumps across the plot from one sign to the other,
- * as at an asymptote, so branches such as those of 1/x are not joined.
+ * is undefined and where it is not continuous between two samples, as at an
+ * asymptote, so branches such as those of 1/x are not joined, while a steep
+ * but continuous line such as 1000x stays one piece.
+ *
+ * Between two samples whose values differ by more than a fraction of a pixel
+ * on the plot, the interval is halved repeatedly, following the half with the
+ * larger change. For a continuous function that change shrinks with the
+ * interval; at a pole or a jump it does not. The number of halvings per pair
+ * and the evaluations for the whole curve are bounded; when the budget runs
+ * out, a jump across the plot from one sign to the other splits the line.
  */
 export function sampleExpression(node: Expression, range: Range, points = 600): Point[][] {
- const count = Math.max(2, Math.min(expressionLimits.points, Math.floor(points)))
- const height = range.yMax - range.yMin
+ const count = Math.max(2, Math.min(expressionLimits.points, Number.isFinite(points) ? Math.floor(points) : 600))
+ const yMin = Math.min(range.yMin, range.yMax), yMax = Math.max(range.yMin, range.yMax)
+ const height = yMax - yMin
+ const tolerance = (Number.isFinite(height) && height > 0 ? height : 1) * 1e-3
+ let budget = count * continuityBudget
+ /** Whether the function is continuous between two finite samples, as far as the plot can show. */
+ const continuous = (a: Point, b: Point): boolean => {
+  // Both ends beyond the same edge: whatever happens between them is not visible.
+  if ((a.y > yMax && b.y > yMax) || (a.y < yMin && b.y < yMin)) return true
+  let left = a, right = b
+  for (let depth = 0; depth < continuityDepth; depth++) {
+   if (Math.abs(right.y - left.y) <= tolerance) return true
+   if (budget <= 0) return !(Math.sign(a.y) !== Math.sign(b.y) && Math.abs(b.y - a.y) > height)
+   const x = left.x + (right.x - left.x) / 2
+   // The interval cannot be split further in floating point.
+   if (!(x > Math.min(left.x, right.x) && x < Math.max(left.x, right.x))) break
+   budget--
+   const y = evaluate(node, x)
+   if (!Number.isFinite(y)) return false
+   const middle = { x, y }
+   if (Math.abs(y - left.y) >= Math.abs(right.y - y)) right = middle
+   else left = middle
+  }
+  return Math.abs(right.y - left.y) <= tolerance
+ }
  const segments: Point[][] = []
  let current: Point[] = []
  let previous: Point | null = null
@@ -168,7 +203,7 @@ export function sampleExpression(node: Expression, range: Range, points = 600): 
    previous = null
    continue
   }
-  if (previous && Math.sign(y) !== Math.sign(previous.y) && Math.abs(y - previous.y) > height) {
+  if (previous && !continuous(previous, { x, y })) {
    if (current.length) segments.push(current)
    current = []
   }

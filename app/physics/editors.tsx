@@ -5,8 +5,8 @@ import { createShapeId, type Editor, type TLShapeId, type VecLike } from 'tldraw
 import { X } from 'lucide-react'
 import { physicsLimits } from '../pdf-schema.mjs'
 import { ExpressionError, parseExpression } from './expression'
-import { formatNumber, renderFormula, vectorCaption, vectorValues } from './values'
-import { physicsEditEvent, type FormulaShape, type GraphShape, type VectorShape } from './shapes'
+import { formatNumber, renderFormula, rotateVector, vectorCaption, vectorValues } from './values'
+import { physicsEditEvent, vectorRotation, type FormulaShape, type GraphShape, type VectorShape } from './shapes'
 
 export type PhysicsKind = 'formula' | 'vector' | 'graph'
 type Target = { kind: 'formula'; shape?: FormulaShape; at: VecLike } | { kind: 'vector'; shape: VectorShape } | { kind: 'graph'; shape: GraphShape }
@@ -157,9 +157,10 @@ function NumberField({ label, value, onChange, step = 'any' }: { label: string; 
 const parseNumber = (value: string) => Number(value.trim().replace(',', '.').replace('−', '-'))
 const toText = (value: number) => formatNumber(value, 4).replace('−', '-')
 
+/** The projections are on the page axes, so a rotated vector shows and takes the values it has as drawn. */
 function VectorEditor({ editor, shape, close }: { editor: Editor; shape: VectorShape; close: () => void }) {
  const grid = editor.getDocumentSettings().gridSize
- const initial = vectorValues(shape.props.dx, shape.props.dy, grid, shape.props.perCell)
+ const initial = vectorValues(shape.props.dx, shape.props.dy, grid, shape.props.perCell, vectorRotation(editor, shape))
  const [label, setLabel] = useState(shape.props.label)
  const [unit, setUnit] = useState(shape.props.unit)
  const [perCell, setPerCell] = useState(toText(shape.props.perCell))
@@ -172,11 +173,14 @@ function VectorEditor({ editor, shape, close }: { editor: Editor; shape: VectorS
  const preview = error ? '' : vectorCaption(label, unit, vectorValues(x / scale * grid, -y / scale * grid, grid, scale))
  const save = () => {
   if (error) return
-  if (!editor.getShape(shape.id)) return close()
+  const current = editor.getShape<VectorShape>(shape.id)
+  if (!current) return close()
+  // Back from page directions into the vector's own, using its rotation now.
+  const local = rotateVector(x / scale * grid, -y / scale * grid, -vectorRotation(editor, current))
   editor.markHistoryStoppingPoint('Изменить вектор')
   editor.updateShape<VectorShape>({ id: shape.id, type: 'vector', props: {
    label: label.slice(0, physicsLimits.label), unit: unit.slice(0, physicsLimits.unit), perCell: scale, projections,
-   dx: x / scale * grid, dy: -y / scale * grid,
+   dx: local.x, dy: local.y,
   } })
   close()
  }

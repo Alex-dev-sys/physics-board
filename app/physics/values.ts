@@ -14,13 +14,36 @@ export type VectorValues = { fx: number; fy: number; magnitude: number; angle: n
  * the camera zoom has no effect because everything is measured in grid cells.
  * The angle is measured from the x axis, counter-clockwise, and is undefined
  * for a zero vector.
+ *
+ * `dx` and `dy` are in the shape's own coordinates; `rotation` is the shape's
+ * total rotation on the page, its own and that of its groups and frames, in
+ * radians, clockwise on screen. The values are those of the vector as drawn
+ * on the page.
  */
-export function vectorValues(dx: number, dy: number, gridSize: number, perCell: number): VectorValues {
- const fx = dx / gridSize * perCell
+export function vectorValues(dx: number, dy: number, gridSize: number, perCell: number, rotation = 0): VectorValues {
+ const page = rotateVector(dx, dy, rotation)
+ const fx = page.x / gridSize * perCell + 0
  // Adding zero turns −0 into 0, so a vector pointing left has an angle of 180°, not −180°.
- const fy = -dy / gridSize * perCell + 0
+ const fy = -page.y / gridSize * perCell + 0
  const magnitude = Math.hypot(fx, fy)
  return { fx, fy, magnitude, angle: magnitude < 1e-9 ? null : Math.atan2(fy, fx) * 180 / Math.PI }
+}
+
+/**
+ * Rotate an offset by an angle in radians, clockwise on screen (y points down),
+ * as tldraw rotates shapes. Multiples of a quarter turn give exact results.
+ * Use the negative angle to go from page directions back to a shape's own.
+ */
+export function rotateVector(x: number, y: number, rotation: number): { x: number; y: number } {
+ if (!rotation) return { x, y }
+ const quarter = rotation / (Math.PI / 2)
+ let cos = Math.cos(rotation), sin = Math.sin(rotation)
+ if (Math.abs(quarter - Math.round(quarter)) < 1e-9) {
+  const turn = ((Math.round(quarter) % 4) + 4) % 4
+  cos = [1, 0, -1, 0][turn]
+  sin = [0, 1, 0, -1][turn]
+ }
+ return { x: x * cos - y * sin + 0, y: x * sin + y * cos + 0 }
 }
 
 export function vectorCaption(label: string, unit: string, values: VectorValues): string {

@@ -2,15 +2,15 @@
 import 'katex/dist/katex.min.css'
 import { useMemo } from 'react'
 import {
- BaseBoxShapeUtil, Circle2d, Edge2d, getColorValue, Group2d, HTMLContainer, Rectangle2d, resizeScaled, ShapeUtil, SVGContainer,
- getDefaultColorTheme, useDefaultColorTheme, useEditor, useValue, Vec, type IndexKey, type SvgExportContext, type TLDefaultColorTheme,
+ BaseBoxShapeUtil, Circle2d, Edge2d, getColorValue, Group2d, HTMLContainer, Mat, Polygon2d, Rectangle2d, resizeScaled, ShapeUtil, SVGContainer,
+ getDefaultColorTheme, useDefaultColorTheme, useEditor, useValue, Vec, type Editor, type IndexKey, type SvgExportContext, type TLDefaultColorTheme,
  type TLHandle, type TLHandleDragInfo, type TLResizeInfo, type TLShape, type TLShapePartial,
 } from 'tldraw'
 import {
  formulaShapeMigrations, formulaShapeProps, graphShapeMigrations, graphShapeProps, vectorShapeMigrations, vectorShapeProps,
 } from '../pdf-schema.mjs'
 import { ExpressionError, parseExpression, sampleExpression } from './expression'
-import { formatNumber, renderFormula, vectorCaption, vectorValues } from './values'
+import { formatNumber, renderFormula, rotateVector, vectorCaption, vectorValues } from './values'
 
 type Props<T extends Record<string, { validate: (value: unknown) => unknown }>> = { [K in keyof T]: ReturnType<T[K]['validate']> }
 declare module '@tldraw/tlschema' {
@@ -103,13 +103,24 @@ export class VectorShapeUtil extends ShapeUtil<VectorShape> {
  override hideSelectionBoundsFg() { return true }
  override getGeometry(shape: VectorShape) {
   const { dx, dy, label, unit, perCell } = shape.props
-  const caption = vectorCaption(label, unit, vectorValues(dx, dy, this.editor.getDocumentSettings().gridSize, perCell))
-  const place = captionPlace(dx, dy)
+  // Geometry is cached by shape content. Read the page transform reactively
+  // so the label hit area follows an edit that changes only rotation.
+  const rotation = this.editor.getShape(shape.id)
+   ? this.editor.getShapePageTransform(shape.id).rotation()
+   : vectorRotation(this.editor, shape)
+  const caption = vectorCaption(label, unit, vectorValues(dx, dy, this.editor.getDocumentSettings().gridSize, perCell, rotation))
+  // The caption is drawn upright on the page, so its box is placed in page directions and turned back into the shape's own.
+  const page = rotateVector(dx, dy, rotation)
+  const place = captionPlace(page.x, page.y)
   // The caption can be clicked too, so a double-click on it opens the editor.
   const width = caption.length * 9.5, height = 24
-  const label2d = new Rectangle2d({ x: place.anchor === 'end' ? place.x - width : place.x, y: place.y - height / 2, width, height, isFilled: true })
+  const left = place.anchor === 'end' ? place.x - width : place.x, top = place.y - height / 2
+  const corners = [[left, top], [left + width, top], [left + width, top + height], [left, top + height]]
+   .map(([x, y]) => { const local = rotateVector(x, y, -rotation); return new Vec(local.x, local.y) })
+  const label2d = new Polygon2d({ points: corners, isFilled: true })
   const line = Math.hypot(dx, dy) < 1 ? new Circle2d({ x: -6, y: -6, radius: 6, isFilled: true }) : new Edge2d({ start: new Vec(0, 0), end: new Vec(dx, dy) })
-  return new Group2d({ children: [line, label2d] })
+  // tldraw uses the first child's fill for hit priority over a filled shape below.
+  return new Group2d({ children: [label2d, line] })
  }
  override getHandles(shape: VectorShape): TLHandle[] {
   return [
@@ -117,21 +128,35 @@ export class VectorShapeUtil extends ShapeUtil<VectorShape> {
    { id: 'end', type: 'vertex', index: 'a2' as IndexKey, x: shape.props.dx, y: shape.props.dy, canSnap: true },
   ]
  }
+ /** Handles move in the shape's own coordinates; the grid lines they snap to run along the page. */
  override onHandleDrag(shape: VectorShape, { handle }: TLHandleDragInfo<VectorShape>) {
   const grid = this.editor.getInstanceState().isGridMode ? this.editor.getDocumentSettings().gridSize : 0
   const snap = (value: number) => grid ? Math.round(value / grid) * grid : value
-  if (handle.id === 'end') return { ...shape, props: { ...shape.props, dx: snap(handle.x), dy: snap(handle.y) } }
+  const rotation = vectorRotation(this.editor, shape)
+  if (handle.id === 'end') {
+   const page = rotateVector(handle.x, handle.y, rotation)
+   const local = rotateVector(snap(page.x), snap(page.y), -rotation)
+   return { ...shape, props: { ...shape.props, dx: local.x, dy: local.y } }
+  }
   // Moving the start keeps the end where it is on the page.
-  const x = snap(shape.x + handle.x) - shape.x, y = snap(shape.y + handle.y) - shape.y
-  return { ...shape, x: shape.x + x, y: shape.y + y, props: { ...shape.props, dx: shape.props.dx - x, dy: shape.props.dy - y } }
+  const parent = this.editor.getShapeParentTransform(shape)
+  const toPage = Mat.Compose(parent, Mat.Translate(shape.x, shape.y), Mat.Rotate(shape.rotation))
+  const start = Mat.applyToPoint(toPage, { x: handle.x, y: handle.y })
+  const end = Mat.applyToPoint(toPage, { x: shape.props.dx, y: shape.props.dy })
+  const snapped = { x: snap(start.x), y: snap(start.y) }
+  const origin = Mat.applyToPoint(Mat.Inverse(parent), snapped)
+  const local = rotateVector(end.x - snapped.x, end.y - snapped.y, -rotation)
+  return { ...shape, x: origin.x, y: origin.y, props: { ...shape.props, dx: local.x, dy: local.y } }
  }
  override getText(shape: VectorShape) {
-  return vectorCaption(shape.props.label, shape.props.unit, vectorValues(shape.props.dx, shape.props.dy, this.editor.getDocumentSettings().gridSize, shape.props.perCell))
+  const { dx, dy, label, unit, perCell } = shape.props
+  return vectorCaption(label, unit, vectorValues(dx, dy, this.editor.getDocumentSettings().gridSize, perCell, vectorRotation(this.editor, shape)))
  }
  override onDoubleClick(shape: VectorShape) { return requestEdit(shape) }
  component(shape: VectorShape) { return <VectorView shape={shape}/> }
  override toSvg(shape: VectorShape, ctx: SvgExportContext) {
-  return <VectorDrawing shape={shape} theme={getDefaultColorTheme({ isDarkMode: ctx.isDarkMode })} gridSize={this.editor.getDocumentSettings().gridSize}/>
+  return <VectorDrawing shape={shape} theme={getDefaultColorTheme({ isDarkMode: ctx.isDarkMode })}
+   gridSize={this.editor.getDocumentSettings().gridSize} rotation={vectorRotation(this.editor, shape)}/>
  }
  indicator(shape: VectorShape) { return <line x1={0} y1={0} x2={shape.props.dx} y2={shape.props.dy}/> }
 }
@@ -151,22 +176,38 @@ function captionPlace(dx: number, dy: number): { x: number; y: number; anchor: '
  return { x: dx / 2 + nx * 22 * side, y: dy / 2 + ny * 22 * side, anchor: nx * side >= 0 ? 'start' : 'end' }
 }
 
+/**
+ * The total rotation of a vector on the page in radians: its own and that of the
+ * groups and frames it is in. Works for a record that is not in the store yet.
+ */
+export function vectorRotation(editor: Editor, shape: VectorShape): number {
+ return editor.getShapeParentTransform(shape).rotation() + shape.rotation
+}
+
 function VectorView({ shape }: { shape: VectorShape }) {
  const editor = useEditor()
  const theme = useDefaultColorTheme()
  const gridSize = useValue('grid size', () => editor.getDocumentSettings().gridSize, [editor])
- return <SVGContainer className="board-vector" style={{ overflow: 'visible' }}><VectorDrawing shape={shape} theme={theme} gridSize={gridSize}/></SVGContainer>
+ // tldraw memoizes the inner component by props and meta, so a rotation
+ // alone must be observed through the live page transform.
+ const rotation = useValue('vector rotation', () => editor.getShapePageTransform(shape.id).rotation(), [editor, shape.id])
+ return <SVGContainer className="board-vector" style={{ overflow: 'visible' }}><VectorDrawing shape={shape} theme={theme} gridSize={gridSize} rotation={rotation}/></SVGContainer>
 }
 
-function VectorDrawing({ shape, theme, gridSize }: { shape: VectorShape; theme: TLDefaultColorTheme; gridSize: number }) {
- const { dx, dy, label, unit, perCell, projections, color } = shape.props
+/**
+ * Drawn in page directions inside a group that undoes the shape's total rotation,
+ * so projections run along the page axes and the text stays upright.
+ */
+function VectorDrawing({ shape, theme, gridSize, rotation }: { shape: VectorShape; theme: TLDefaultColorTheme; gridSize: number; rotation: number }) {
+ const { label, unit, perCell, projections, color } = shape.props
+ const { x: dx, y: dy } = rotateVector(shape.props.dx, shape.props.dy, rotation)
  const values = vectorValues(dx, dy, gridSize, perCell)
  const stroke = getColorValue(theme, color, 'solid')
  const muted = getColorValue(theme, 'grey', 'solid')
  const length = Math.hypot(dx, dy)
  const place = captionPlace(dx, dy)
  const name = label || 'F'
- return <g>
+ return <g transform={rotation ? `rotate(${-rotation * 180 / Math.PI})` : undefined}>
   {projections && length > 0 && <g stroke={muted} strokeWidth={1.5} fill="none">
    <line x1={dx} y1={dy} x2={dx} y2={0} strokeDasharray="5 5"/>
    <line x1={dx} y1={dy} x2={0} y2={dy} strokeDasharray="5 5"/>
@@ -207,6 +248,7 @@ export class GraphShapeUtil extends BaseBoxShapeUtil<GraphShape> {
 }
 
 const plotPadding = { left: 46, right: 16, top: 26, bottom: 30 }
+const maxGridLines = 64
 
 /** Layout of a graph in its own coordinates: grid, axes, ticks and the sampled curve. */
 export function layoutGraph(props: GraphShape['props']) {
@@ -219,10 +261,21 @@ export function layoutGraph(props: GraphShape['props']) {
  const px = (x: number) => left + (x - xMin) / spanX * width
  const py = (y: number) => top + (yMax - y) / spanY * height
  const lines = (min: number, max: number) => {
-  let gap = step
-  while ((max - min) / gap > 40) gap *= 2
+  const span = max - min
+  if (!Number.isFinite(span) || span <= 0) return []
+  let gap = Number.isFinite(step) && step > 0 ? step : span / 10
+  // At most 40 lines; the number of doublings is bounded as well.
+  for (let i = 0; i < 1100 && span / gap > 40; i++) gap *= 2
+  if (!(gap > 0) || !Number.isFinite(gap) || span / gap > 40) return []
+  // Lines are counted, not accumulated, so a step lost in floating point cannot stall the loop.
+  const first = Math.ceil(min / gap - 1e-9)
+  const total = Math.min(maxGridLines, Math.floor(max / gap + 1e-9) - first + 1)
   const values: number[] = []
-  for (let value = Math.ceil(min / gap) * gap; value <= max + gap * 1e-9; value += gap) values.push(Number(value.toFixed(10)))
+  for (let i = 0; i < total; i++) {
+   const value = (first + i) * gap
+   const tidy = Math.abs(value) < gap * 1e-6 ? 0 : Number(value.toPrecision(12))
+   if (values[values.length - 1] !== tidy) values.push(tidy)
+  }
   return values
  }
  const xs = lines(xMin, xMax), ys = lines(yMin, yMax)

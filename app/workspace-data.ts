@@ -83,15 +83,48 @@ export function roomToken(hash: string, kind: 'cloud' | 'room' = 'cloud'): strin
  return token && roomId.test(token) ? token : null
 }
 
+/** A file bookmark identifies the room, never an invitation. Resolve it only
+ * through membership already established in this browser. */
+export function memberRoom(hash: string) {
+ const id = new URLSearchParams(hash.slice(1)).get('member')
+ return id && personalId.test(id) ? id : null
+}
+
+export function memberToken(room: string): string | null {
+ try {
+  for (const board of listBoards()) {
+   if (board.kind === 'cloud' && localStorage.getItem(legacyRoomsPrefix + board.id) === room) return board.id
+  }
+ } catch { /* No stored membership. */ }
+ return null
+}
+
+export function fileBookmark(url: URL, scope: string, storage: Pick<Storage, 'getItem'> = localStorage): string {
+ const invitation = roomToken(url.hash)
+ const member = memberRoom(url.hash)
+ const local = roomToken(url.hash, 'room')
+ if (invitation || member || (roomId.test(scope) && !local)) {
+  const room = storage.getItem(legacyRoomsPrefix + scope)
+  if (!room || !personalId.test(room)) throw new Error('Нет сохранённой комнаты')
+  const bookmark = new URL(editorPath, url.origin)
+  bookmark.hash = 'member=' + room
+  const pdf = url.searchParams.get('pdf')
+  if (pdf) bookmark.searchParams.set('pdf', pdf)
+  return bookmark.href
+ } else if (local) url.searchParams.delete('id')
+ return url.href
+}
+
 export function invitationHref(input: string, origin: string): string | null {
  try {
   const url = new URL(input, origin)
   const token = roomToken(url.hash)
-  if (!token || url.origin !== origin || (url.pathname !== '/' && url.pathname !== editorPath)) return null
+  const member = memberRoom(url.hash)
+  if ((!token && !member) || url.origin !== origin || (url.pathname !== '/' && url.pathname !== editorPath)) return null
   const params = new URLSearchParams()
   const pdf = url.searchParams.get('pdf')
   if (pdf) params.set('pdf', pdf)
-  return editorPath + (params.size ? '?' + params : '') + '#cloud=' + token
+  return editorPath + (params.size ? '?' + params : '') + (member ? '#member=' + member : '#cloud=' + token)
  } catch {
   return null
  }

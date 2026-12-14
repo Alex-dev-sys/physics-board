@@ -143,17 +143,25 @@ export function isEmptyCloudDiff(diff: CloudDiff) {
  return !diff.put.length && !diff.remove.length && !diff.materials.length && !diff.removedMaterials.length
 }
 
-/** Write a diff as whole records, replacing any field-level values for them. */
+/** Preserve field granularity when multiple offline editors rebase on the same checkpoint. */
 export function applyCloudDiff(doc: Y.Doc, diff: CloudDiff) {
  if (isEmptyCloudDiff(diff)) return
  const { base, fields } = recordMaps(doc)
  const materials = doc.getMap('materials')
- const changed = new Set<string>([...diff.put.map(record => record.id), ...diff.remove])
+ const before = readCloudRecords(doc)
+ const replaced = new Set<string>(diff.remove)
+ for (const record of diff.put) {
+  const old = before[record.id]
+  if (!old || old.typeName !== record.typeName || ('type' in old && (!('type' in record) || record.type !== old.type))) replaced.add(record.id)
+ }
  doc.transact(() => {
   for (const key of [...fields.keys()]) {
-   if (changed.has(key.split(delimiter, 1)[0])) fields.delete(key)
+   if (replaced.has(key.split(delimiter, 1)[0])) fields.delete(key)
   }
-  for (const record of diff.put) base.set(record.id, record)
+  for (const record of diff.put) {
+   if (replaced.has(record.id)) base.set(record.id, record)
+   else writeFields(fields, before[record.id], record)
+  }
   for (const id of diff.remove) base.set(id, null)
   for (const [id, value] of diff.materials) materials.set(id, value)
   for (const id of diff.removedMaterials) materials.delete(id)
@@ -191,7 +199,7 @@ function writeFields(fields: Y.Map<FieldValue>, before: TLRecord, after: TLRecor
  const previous = before as unknown as Record<string, unknown>
  const current = after as unknown as Record<string, unknown>
  const write = (key: string, oldValue: unknown, value: unknown) => {
-  if (!Object.is(oldValue, value)) fields.set(key, value === undefined ? [] : [value])
+  if (!isEqual(oldValue, value)) fields.set(key, value === undefined ? [] : [value])
  }
  for (const field of new Set([...Object.keys(previous), ...Object.keys(current)])) {
   const key = after.id + delimiter + field

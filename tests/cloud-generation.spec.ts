@@ -1,10 +1,10 @@
 import { expect, test } from '@playwright/test'
 import { createShapeId, createTLStore, DocumentRecordType, DrawShapeUtil, GeoShapeUtil, PageRecordType, TLDOCUMENT_ID, type IndexKey, type TLGeoShape, type TLRecord, type TLStore } from 'tldraw'
 import * as Y from 'yjs'
-import { rebaseBoard } from '../app/cloud/rebase'
+import { readSide, rebaseBoard, rebasedDocument } from '../app/cloud/rebase'
 import { bindCloudStore, compactCloudDocument, readCloudRecords, seedCloudDocument, validateCloudDocument } from '../app/cloud/store-binding'
 import { CloudUpdateLog, type GenerationSwitch } from '../app/cloud/update-log'
-import { encodeUpdate } from '../app/cloud/wire'
+import { decodeUpdate, encodeUpdate, unsavedUpdate } from '../app/cloud/wire'
 import { createBoardSchema } from '../app/pdf-schema.mjs'
 import { fakeCloud } from './fake-cloud'
 
@@ -67,6 +67,36 @@ test('a busy lesson grows the history; rebuilding keeps every record and materia
   store.dispose()
   doc.destroy()
  }
+})
+
+test('two clients rebasing simultaneously preserve independent fields in either upload order', async () => {
+ const shape = geo('shared', 0)
+ const original = seed([shape])
+ const server = compactCloudDocument(original)
+ const state = Y.encodeStateAsUpdate(server)
+ const base = readSide(original)
+ const mine = structuredClone(base), other = structuredClone(base)
+ Object.assign(mine.records[shape.id], { x: 333 })
+ Object.assign((other.records[shape.id] as TLGeoShape).props, { color: 'blue' })
+ const edits = [mine, other].map(side => rebasedDocument(state, base, side))
+ try {
+  for (const order of [[0, 1], [1, 0]]) {
+   const room = crypto.randomUUID(), cloud = fakeCloud(room)
+   cloud.install()
+   const final = new Y.Doc()
+   try {
+    cloud.tables.board_checkpoints.push({ room_id: room, generation: 2, revision: 2, payload: encodeUpdate(state) })
+    for (const index of order) {
+     const token = 'student-' + index
+     cloud.addUser(token)
+     const payload = encodeUpdate(unsavedUpdate(edits[index].doc, server)!)
+     expect((await cloud.post(token, { generation: 2, payload })).status).toBe(200)
+    }
+    Y.applyUpdate(final, decodeUpdate(cloud.tables.board_checkpoints[0].payload as string))
+    expect(validateCloudDocument(final)[shape.id]).toMatchObject({ x: 333, props: { color: 'blue' } })
+   } finally { cloud.uninstall(); final.destroy() }
+  }
+ } finally { original.destroy(); server.destroy(); edits.forEach(edit => edit.doc.destroy()) }
 })
 
 test('the merge moves only own changes and reports clashes', () => {

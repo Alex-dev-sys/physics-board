@@ -8,7 +8,6 @@ import { createBoardSchema } from '../../pdf-schema.mjs'
 type Checkpoint = { revision: number; generation: number; payload: string }
 type RequestBody = { room: string; action: 'save' | 'list' | 'get' | 'restore' | 'delete'; name?: string; version?: string; revision?: number }
 
-const maxVersions = 30
 const backupName = 'Перед восстановлением'
 
 /** Files the board uses, as storage paths inside the room's folder. */
@@ -40,18 +39,6 @@ async function checkpoint(db: SupabaseClient, room: string) {
  return data && { ...data, generation: Number(data.generation ?? 1) }
 }
 
-async function saveVersion(db: SupabaseClient, room: string, author: string, name: string, current: Checkpoint) {
- const doc = openDocument(current.payload, room)
- try {
-  const { error } = await db.from('board_versions').insert({
-   room_id: room, name, author_id: author, revision: current.revision, generation: current.generation,
-   schema: createBoardSchema().serialize(), material_paths: materialPaths(doc, room), payload: current.payload,
-  })
-  if (error) throw error
- } finally {
-  doc.destroy()
- }
-}
 
 /**
  * Named versions for the room owner: save the confirmed board, list, read one
@@ -111,39 +98,32 @@ export async function POST(request: Request) {
 
   const current = await checkpoint(db, body.room)
   if (!current) return new Response(null, { status: 409 })
-  const { data: existing, error: countError } = await db.from('board_versions').select('id').eq('room_id', body.room)
-  if (countError) throw countError
-
-  if (body.action === 'save') {
-   if (existing.length >= maxVersions) return Response.json({ reason: 'limit' }, { status: 409 })
-   try {
-    await saveVersion(db, body.room, user.id, body.name!.trim(), current)
-   } catch (error) {
-    if (error instanceof Error && !('code' in error)) return new Response(null, { status: 422 })
-    throw error
-   }
-   return Response.json({ revision: current.revision })
+  if (body.action === 'restore') {
+   if (current.revision !== body.revision) return Response.json({ reason: 'revision', revision: current.revision }, { status: 409 })
+   const { data: version, error } = await db.from('board_versions').select('payload').eq('room_id', body.room).eq('id', body.version).maybeSingle()
+   if (error) throw error
+   if (!version) return new Response(null, { status: 404 })
+   try { openDocument(version.payload, body.room).destroy() }
+   catch { return new Response(null, { status: 422 }) }
   }
 
-  // Restore over the current board.
-  if (current.revision !== body.revision) return Response.json({ reason: 'revision', revision: current.revision }, { status: 409 })
-  const { data: version, error: versionError } = await db.from('board_versions').select('payload').eq('room_id', body.room).eq('id', body.version).maybeSingle()
-  if (versionError) throw versionError
-  if (!version) return new Response(null, { status: 404 })
+  let paths: string[]
   try {
-   openDocument(version.payload, body.room).destroy()
-  } catch {
-   return new Response(null, { status: 422 })
-  }
-  if (existing.length >= maxVersions) return Response.json({ reason: 'limit' }, { status: 409 })
-  await saveVersion(db, body.room, user.id, backupName, current)
-  const next = { revision: current.revision + 1, generation: current.generation + 1 }
-  const write = await db.from('board_checkpoints').update({ ...next, payload: version.payload })
-   .eq('room_id', body.room).eq('revision', current.revision).eq('generation', current.generation).select('revision').maybeSingle()
-  if (write.error) throw write.error
-  // Someone wrote between the check and the switch: the preview must be refreshed.
-  if (!write.data) return Response.json({ reason: 'revision' }, { status: 409 })
-  return Response.json(next)
+   const doc = openDocument(current.payload, body.room)
+   try { paths = materialPaths(doc, body.room) } finally { doc.destroy() }
+  } catch { return new Response(null, { status: 422 }) }
+
+  // The database rechecks the checkpoint and the limit under one row lock.
+  const { data, error } = await db.rpc('commit_board_version', {
+   p_room: body.room, p_actor: user.id, p_revision: current.revision, p_generation: current.generation,
+   p_name: body.action === 'save' ? body.name!.trim() : backupName,
+   p_schema: createBoardSchema().serialize(), p_paths: paths,
+   p_restore: body.action === 'restore' ? body.version : null,
+  })
+  if (error?.code === '42501') return new Response(null, { status: 403 })
+  if (error) throw error
+  if (data.reason === 'missing') return new Response(null, { status: 404 })
+  return Response.json(data, { status: data.reason ? 409 : 200 })
  } catch (error) {
   console.error('Board version request failed', error instanceof Error ? error.message : 'unknown')
   return new Response(null, { status: 503 })

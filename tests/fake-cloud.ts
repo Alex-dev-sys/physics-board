@@ -35,6 +35,23 @@ export function fakeCloud(room: string) {
    const id = users.get(token)
    return id ? Response.json({ id, aud: 'authenticated' }) : Response.json({ message: 'invalid' }, { status: 401 })
   }
+  if (table === 'commit_board_version') {
+   const { p_room, p_actor, p_revision, p_generation, p_name, p_schema, p_paths, p_restore } = await request.json()
+   if (!tables.board_rooms.some(row => row.id === p_room && row.owner_id === p_actor))
+    return Response.json({ code: '42501', message: 'owner only' }, { status: 403 })
+   const current = tables.board_checkpoints.find(row => row.room_id === p_room)
+   if (!current || current.revision !== p_revision || current.generation !== p_generation)
+    return Response.json({ reason: 'revision', revision: current?.revision })
+   const versions = tables.board_versions.filter(row => row.room_id === p_room)
+   const restore = versions.find(row => row.id === p_restore)
+   if (p_restore && !restore) return Response.json({ reason: 'missing' })
+   if (versions.length >= 30) return Response.json({ reason: 'limit' })
+   tables.board_versions.push({ ...current, id: crypto.randomUUID(), created_at: new Date().toISOString(),
+    name: p_name, author_id: p_actor, schema: p_schema, material_paths: p_paths })
+   if (!restore) return Response.json({ revision: p_revision })
+   Object.assign(current, { revision: p_revision + 1, generation: p_generation + 1, payload: restore.payload })
+   return Response.json({ revision: current.revision, generation: current.generation })
+  }
   if (table === 'commit_board_checkpoint') {
    const { p_room, p_actor, p_revision, p_generation, p_next, p_payload } = await request.json()
    if (!tables.board_members.some(row => row.room_id === p_room && row.user_id === p_actor && row.role === 'editor'))

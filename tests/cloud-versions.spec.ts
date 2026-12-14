@@ -4,8 +4,9 @@ import * as Y from 'yjs'
 import { POST as versions } from '../app/api/board-versions/route'
 import { readCloudRecords, seedCloudDocument } from '../app/cloud/store-binding'
 import { CloudUpdateLog } from '../app/cloud/update-log'
-import { moveContents, versionContents } from '../app/cloud/versions'
-import { encodeUpdate } from '../app/cloud/wire'
+import { moveContents, restoreVersionAsCopy, versionContents } from '../app/cloud/versions'
+import { decodeUpdate, encodeUpdate, maxUpdateSize } from '../app/cloud/wire'
+import type { SupabaseClient } from '@supabase/supabase-js'
 import { createPdfAsset } from '../app/pdf-assets'
 import { createBoardSchema } from '../app/pdf-schema.mjs'
 import { fakeCloud } from './fake-cloud'
@@ -101,6 +102,60 @@ test('restoring over the board keeps a backup, refuses a stale preview and merge
   doc.destroy()
   cloud.uninstall()
  }
+})
+
+test('racing restores create one backup and racing saves respect the final slot', async () => {
+ const room = crypto.randomUUID(), cloud = fakeCloud(room), doc = lesson(room)
+ cloud.install()
+ try {
+  cloud.addUser('teacher', 'owner')
+  await cloud.post('teacher', { payload: encodeUpdate(Y.encodeStateAsUpdate(doc)), initialize: true })
+  const save = () => ask('teacher', room, { action: 'save', name: 'До урока' })
+  await save()
+  const versions = cloud.tables.board_versions
+  const restore = () => ask('teacher', room, { action: 'restore', version: versions[0].id, revision: 1 })
+  expect((await Promise.all([restore(), restore()])).map(r => r.status).sort()).toEqual([200, 409])
+  expect(versions).toHaveLength(2)
+  while (versions.length < 29) versions.push({ ...versions[0], id: crypto.randomUUID() })
+  expect((await Promise.all([save(), save()])).map(r => r.status).sort()).toEqual([200, 409])
+  expect(versions).toHaveLength(30)
+ } finally { doc.destroy(); cloud.uninstall() }
+})
+
+test('copying a large version registers a small room and sends all records as checkpoint parts', async () => {
+ const originalFetch = globalThis.fetch
+ const source = new Y.Doc(), target = new Y.Doc()
+ const notes = 'x'.repeat(13 * 1024 * 1024)
+ const document = DocumentRecordType.create({ id: TLDOCUMENT_ID, meta: { notes } })
+ const room = crypto.randomUUID(), copy = crypto.randomUUID()
+ const parts: string[] = []
+ const client = {
+  auth: { getSession: async () => ({ data: { session: { access_token: 'teacher' } } }) },
+  rpc: async (name: string, args: { p_snapshot: unknown }) => {
+   expect(name).toBe('create_board_room')
+   expect(Buffer.byteLength(JSON.stringify(args.p_snapshot))).toBeLessThan(12 * 1024 * 1024)
+   return { data: copy }
+  },
+  from: () => ({ upsert: async (rows: { part: number; payload: string }[]) => {
+   for (const row of rows) parts[row.part] = row.payload
+   return { error: null }
+  } }),
+ } as unknown as SupabaseClient
+ try {
+  seedCloudDocument(source, { store: { [page.id]: page, [document.id]: document }, schema: createBoardSchema().serialize() })
+  const payload = encodeUpdate(Y.encodeStateAsUpdate(source))
+  expect(payload.length).toBeLessThan(maxUpdateSize)
+  globalThis.fetch = async (url, init) => {
+   if (url === '/api/board-versions') return Response.json({ payload })
+   expect(url).toBe('/api/board-sync')
+   expect(JSON.parse(String(init?.body))).toMatchObject({ initialize: true, room: copy, parts: parts.length })
+   return Response.json({ revision: 1 })
+  }
+  await restoreVersionAsCopy(room, crypto.randomUUID(), client)
+  expect(parts.length).toBeGreaterThan(1)
+  Y.applyUpdate(target, decodeUpdate(parts.join('')))
+  expect(readCloudRecords(target)[TLDOCUMENT_ID].meta.notes === notes).toBe(true)
+ } finally { globalThis.fetch = originalFetch; source.destroy(); target.destroy() }
 })
 
 test('a copy of a version points at files in the new room and lists files it could not copy', () => {

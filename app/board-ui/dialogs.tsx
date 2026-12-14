@@ -18,11 +18,11 @@ export function ShareDialog({ link, roleKnown = false, close, notify }: { link: 
 }
 
 export type LeaveTarget = 'workspace' | 'personal'
-export type LeaveState = { target: LeaveTarget; phase: 'saving' | 'problem'; problem?: CloudProblem | 'uploads'; files: string[]; localSaved: boolean }
+export type LeaveState = { target: LeaveTarget; phase: 'saving' | 'problem'; problem?: CloudProblem | 'uploads'; files: string[]; localSaved: boolean; localFailed?: boolean }
 
 const leaveProblems: Record<CloudProblem | 'uploads', { title: string; text: string }> = {
- offline: { title: 'Нет соединения с облаком', text: 'Последние правки сохранены только в этом браузере. Они отправятся, когда вы снова откроете комнату с подключением к сети.' },
- denied: { title: 'Комната не принимает изменения', text: 'Доступ к комнате закрыт или вход в этом браузере устарел. Правки сохранены в этом браузере.' },
+ offline: { title: 'Нет соединения с облаком', text: 'Последние изменения ещё не отправлены. Для синхронизации откройте комнату снова с подключением к сети.' },
+ denied: { title: 'Комната не принимает изменения', text: 'Доступ к комнате закрыт или вход в этом браузере устарел.' },
  'too-large': { title: 'Доска больше облачного лимита', text: 'Облако не может сохранить доску такого размера. Сохраните копию на устройстве и продолжите занятие в новой доске.' },
  invalid: { title: 'Облако не приняло изменения', text: 'Сервер отклонил последние правки. Сохраните копию на устройстве, чтобы ничего не потерять.' },
  uploads: { title: 'Не все файлы загружены', text: 'После выхода эти файлы могут оказаться недоступны. Останьтесь на доске, чтобы завершить загрузку или добавить их заново.' },
@@ -42,7 +42,8 @@ export function LeaveDialog({ state, copying, stay, retry, leave, saveCopy }: {
     <p>{state.problem === 'uploads' ? 'Не загружены:' : 'Эти файлы не сохранены и пропадут после выхода:'}</p>
     <ul className="leave-files">{state.files.map((name, index) => <li key={index}>{name}</li>)}</ul>
    </>}
-   {state.problem !== 'uploads' && !state.localSaved && <p role="status">Проверяем копию в этом браузере…</p>}
+   {state.localFailed ? <p role="alert">Не удалось записать локальную копию. Оставьте вкладку открытой, проверьте свободное место и повторите попытку.</p>
+    : state.problem !== 'uploads' && <p role="status">{state.localSaved ? 'Копия сохранена в этом браузере.' : 'Сохраняем копию в этом браузере…'}</p>}
    <div className="formula-actions">
     <button autoFocus onClick={stay}>Остаться</button>
     {state.problem !== 'uploads' && <button onClick={retry}>Повторить</button>}

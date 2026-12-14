@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react'
 import { Tldraw, type Editor } from 'tldraw'
 import { CloudCanvas } from '../cloud/canvas'
-import { createCloudRoom, initializeCloudRoom } from '../cloud/rooms'
+import { createPendingRoom, initializeCloudRoom } from '../cloud/rooms'
 
 export default function CloudTestPage(){
  const [editor,setEditor]=useState<Editor|null>(null),[token,setToken]=useState<string|null>(null),[status,setStatus]=useState('local'),[error,setError]=useState('')
@@ -12,7 +12,7 @@ export default function CloudTestPage(){
  const create=async()=>{
   if(!editor)return
   const snapshot=editor.store.getStoreSnapshot()
-  const room=await createCloudRoom(snapshot)
+  const room=await createPendingRoom()
   await initializeCloudRoom(room.id,snapshot)
   location.hash='cloud='+room.token
   setToken(room.token)
