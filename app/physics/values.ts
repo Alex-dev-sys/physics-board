@@ -7,6 +7,16 @@ export function formatNumber(value: number, digits = 2): string {
  return (Object.is(rounded, -0) ? 0 : rounded).toString().replace('.', ',').replace('-', '−')
 }
 
+/** A physical amount: ordinary numbers as above, small ones such as 1,6·10⁻¹⁹ with three significant digits instead of a false zero. */
+export function formatAmount(value: number): string {
+ const size = Math.abs(value)
+ if (!size || size >= 0.1 && size < 1e9) return formatNumber(value)
+ if (size >= 0.001 && size < 0.1) return formatNumber(Number(value.toPrecision(3)), 6)
+ const [digits, power] = value.toExponential(2).split('e')
+ const raised = String(Number(power)).replace(/./g, char => '⁰¹²³⁴⁵⁶⁷⁸⁹'[Number(char)] ?? '⁻')
+ return `${formatNumber(Number(digits))}·10${raised}`
+}
+
 export type VectorValues = { fx: number; fy: number; magnitude: number; angle: number | null }
 
 /**
@@ -22,11 +32,15 @@ export type VectorValues = { fx: number; fy: number; magnitude: number; angle: n
  */
 export function vectorValues(dx: number, dy: number, gridSize: number, perCell: number, rotation = 0): VectorValues {
  const page = rotateVector(dx, dy, rotation)
- const fx = page.x / gridSize * perCell + 0
+ // Rotation leaves rounding noise in a component that should be zero.
+ const noise = Math.hypot(page.x, page.y) * 1e-9
+ const cells = (offset: number) => Math.abs(offset) <= noise ? 0 : offset / gridSize
+ const fx = cells(page.x) * perCell + 0
  // Adding zero turns −0 into 0, so a vector pointing left has an angle of 180°, not −180°.
- const fy = -page.y / gridSize * perCell + 0
+ const fy = -cells(page.y) * perCell + 0
  const magnitude = Math.hypot(fx, fy)
- return { fx, fy, magnitude, angle: magnitude < 1e-9 ? null : Math.atan2(fy, fx) * 180 / Math.PI }
+ // Whether the vector is zero depends on its length on the board, not on the unit.
+ return { fx, fy, magnitude, angle: noise / 1e-9 < 1e-6 ? null : Math.atan2(fy, fx) * 180 / Math.PI }
 }
 
 /**
@@ -48,7 +62,7 @@ export function rotateVector(x: number, y: number, rotation: number): { x: numbe
 
 export function vectorCaption(label: string, unit: string, values: VectorValues): string {
  const name = label || 'F'
- const amount = `${formatNumber(values.magnitude)}${unit ? ' ' + unit : ''}`
+ const amount = `${formatAmount(values.magnitude)}${unit ? ' ' + unit : ''}`
  return values.angle === null ? `${name} = ${amount}, угол не определён` : `${name} = ${amount}, ${formatNumber(values.angle)}°`
 }
 

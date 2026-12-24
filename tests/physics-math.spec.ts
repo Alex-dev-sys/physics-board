@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { createShapeId, PageRecordType, type IndexKey } from 'tldraw'
+import * as Y from 'yjs'
+import { NewerBoardVersionError, validateCloudDocument } from '../app/cloud/store-binding'
 import { evaluate, ExpressionError, parseExpression, sampleExpression } from '../app/physics/expression'
 import { formatNumber, renderFormula, rotateVector, vectorCaption, vectorValues } from '../app/physics/values'
 import { createBoardSchema } from '../app/pdf-schema.mjs'
@@ -138,9 +140,7 @@ test('the shared schema validates physics objects and rejects oversized input', 
  expect(() => schema.types.shape.validate({ ...vector, props: { ...vector.props, perCell: 0 } })).toThrow()
 })
 
-test('a board with objects from a newer version is reported as such, not as damage', async () => {
- const Y = await import('yjs')
- const { NewerBoardVersionError, validateCloudDocument } = await import('../app/cloud/store-binding')
+test('a board with objects from a newer version is reported as such, not as damage', () => {
  const doc = new Y.Doc()
  const base = doc.getMap('tl_base')
  const page = PageRecordType.create({ id: PageRecordType.createId('page'), name: 'Page 1', index: 'a1' as IndexKey })

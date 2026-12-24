@@ -11,11 +11,39 @@ import { bindCloudStore, moveLegacyPdfsToBoard, NewerBoardVersionError, validate
 
 const outdatedMessage = 'Доска создана в новой версии приложения. Обновите страницу — ваши правки сохранены в этом браузере.'
 import { CloudMaterials, type SharedMaterial } from './materials'
-import { uuidPattern } from './wire'
+import { readSide, rebasedDocument } from './rebase'
+import { unsavedUpdate, uuidPattern } from './wire'
 import { isFileAsset } from '../pdf-assets'
-import { boardShapeUtils } from '../board-shapes'
+import { boardEditorOptions, boardShapeUtils } from '../board-shapes'
 import { createBoardSchema } from '../pdf-schema.mjs'
 import { commitLocalCopy } from './local-copy'
+
+/** whenSynced alone never settles if the browser refuses to open the database. */
+function opened(persistence: IndexeddbPersistence) {
+ return Promise.race([persistence.whenSynced, persistence._db.then(() => persistence.whenSynced)])
+}
+
+/** Mark a local copy as used by this tab, so another tab does not delete it. Returns the release. */
+function holdCopy(name: string): () => Promise<unknown> {
+ if (!navigator.locks) return async () => {}
+ let release = () => {}
+ const held = new Promise<void>(resolve => { release = resolve })
+ const done = navigator.locks.request('physics-board-copy-' + name, { mode: 'shared' }, () => held).catch(() => {})
+ return () => { release(); return done }
+}
+
+/** Everything stored in a copy, including edits another tab wrote there. */
+async function storedCopy(persistence: IndexeddbPersistence): Promise<Y.Doc> {
+ const db = await persistence._db
+ const updates = await new Promise<Uint8Array[]>((resolve, reject) => {
+  const read = db.transaction('updates').objectStore('updates').getAll()
+  read.onsuccess = () => resolve(read.result)
+  read.onerror = () => reject(read.error)
+ })
+ const doc = new Y.Doc()
+ doc.transact(() => { for (const update of updates) Y.applyUpdate(doc, update) })
+ return doc
+}
 
 async function confirmLocalCopy(persistence: IndexeddbPersistence) {
  const db = await persistence._db
@@ -48,14 +76,19 @@ function cachedRoom(key: string): string | null {
  }
 }
 
-export function CloudCanvas({token,onMount,components,onStatus,onReady,onMaterials,onConflicts,onAccess}:{token:string;onMount:(editor:Editor)=>void;components?:TLComponents;onStatus:(status:CloudSyncStatus|'loading'|'failed')=>void;onReady:(materials:CloudMaterials)=>void;onMaterials?:(items:SharedMaterial[],materials:CloudMaterials)=>void;onConflicts?:(records:TLRecord[])=>void;onAccess?:(room:string,role:CloudRole|null)=>void}){
+export function CloudCanvas({token,onMount,components,onStatus,onReady,onMaterials,onConflicts,onAccess,onLocalFailure}:{token:string;onMount:(editor:Editor)=>void;components?:TLComponents;onStatus:(status:CloudSyncStatus|'loading'|'failed')=>void;onReady:(materials:CloudMaterials)=>void;onMaterials?:(items:SharedMaterial[],materials:CloudMaterials)=>void;onConflicts?:(records:TLRecord[])=>void;onAccess?:(room:string,role:CloudRole|null)=>void;onLocalFailure?:()=>void}){
  const [store,setStore]=useState<TLStore|null>(null),[error,setError]=useState('')
  useEffect(()=>{
   let disposed = false
   let doc: Y.Doc | undefined, idb: IndexeddbPersistence | undefined, log: CloudUpdateLog | undefined
   let base: Y.Doc | undefined, baseIdb: IndexeddbPersistence | undefined
   // Copies of an earlier generation, removed once the server confirms the new one.
-  const outdated: { idb?: IndexeddbPersistence; baseIdb?: IndexeddbPersistence; docs: Y.Doc[] }[] = []
+  const outdated: { idb?: IndexeddbPersistence; baseIdb?: IndexeddbPersistence; docs: [Y.Doc, Y.Doc]; release: () => Promise<unknown> }[] = []
+  let release: () => Promise<unknown> = async () => {}
+  // The library does not report failed writes, such as a full disk.
+  const watchWrites = (persistence: IndexeddbPersistence) => {
+   void persistence._db.then(db => db.addEventListener('abort', () => { if (!disposed) onLocalFailure?.() })).catch(() => {})
+  }
   let unbind: (() => void) | undefined, stopPresence: (() => void) | undefined, stopMaterials: (() => void) | undefined
   let retry: ReturnType<typeof setTimeout> | undefined
   const key = 'physics-board-room-' + token
@@ -68,32 +101,45 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
     if (disposed) return
     const stored = localGeneration(room)
     let name = stored?.name ?? 'physics-board-cloud-' + room
-    doc = new Y.Doc()
-    idb = new IndexeddbPersistence(name, doc)
-    base = new Y.Doc()
-    baseIdb = new IndexeddbPersistence(name + '-base', base)
-    await Promise.all([idb.whenSynced, baseIdb.whenSynced])
+    const openCopy = async () => {
+     doc = new Y.Doc()
+     base = new Y.Doc()
+     release = holdCopy(name)
+     idb = new IndexeddbPersistence(name, doc)
+     baseIdb = new IndexeddbPersistence(name + '-base', base)
+     try {
+      await Promise.all([opened(idb), opened(baseIdb)])
+      watchWrites(idb)
+      watchWrites(baseIdb)
+     } catch {
+      // Without a local copy the room still works while it is connected.
+      for (const broken of [idb, baseIdb]) void broken.destroy().catch(() => {})
+      idb = baseIdb = undefined
+      if (!disposed) onLocalFailure?.()
+     }
+     return { doc, base }
+    }
+    let copy = await openCopy()
     if (disposed) return
     let hasLocalBoard = false
     try {
-     if (doc.store.pendingStructs || doc.store.pendingDs) throw new Error('Некорректная локальная копия')
-     hasLocalBoard = Object.keys(validateCloudDocument(doc, true)).length > 0
+     if (copy.doc.store.pendingStructs || copy.doc.store.pendingDs) throw new Error('Некорректная локальная копия')
+     hasLocalBoard = Object.keys(validateCloudDocument(copy.doc, true)).length > 0
     } catch (cause) {
      // Objects from a newer version are not damage: keep the copy and ask for a reload.
      if (cause instanceof NewerBoardVersionError) throw cause
-     await Promise.all([idb.clearData(), baseIdb.clearData()])
-     doc.destroy()
-     base.destroy()
+     // One unreadable record must not cost the other unsent edits: start a new copy and leave this one in place.
+     console.warn('The local copy of the room is damaged and was set aside', name)
+     await Promise.all([idb?.destroy(), baseIdb?.destroy()])
+     await release()
+     copy.doc.destroy()
+     copy.base.destroy()
      if (disposed) return
-     name = 'physics-board-cloud-' + room
-     doc = new Y.Doc()
-     idb = new IndexeddbPersistence(name, doc)
-     base = new Y.Doc()
-     baseIdb = new IndexeddbPersistence(name + '-base', base)
-     await Promise.all([idb.whenSynced, baseIdb.whenSynced])
+     name = 'physics-board-cloud-' + room + '-r' + Date.now()
+     copy = await openCopy()
      if (disposed) return
     }
-    let document = doc
+    let document = copy.doc
     const knownGeneration = hasLocalBoard ? stored?.generation ?? 1 : null
     const assets: TLAssetStore = {
      async upload(_asset, file) {
@@ -109,7 +155,14 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
     let previousPeers = new Set<TLInstancePresence['id']>()
     let switching = false, confirmed = false
     let access: CloudRole | null | undefined
+    let rejoined = false
     const roleKey = 'physics-board-role-' + room
+    /** Old PDF windows become board objects. That is an edit, so a viewer leaves it to an editor. */
+    function moveLegacyPdfs() {
+     let role: string | null | undefined = access
+     if (role === undefined) try { role = localStorage.getItem(roleKey) } catch { /* Private browsing. */ }
+     if (role !== 'viewer') moveLegacyPdfsToBoard(document, room)
+    }
     function showRole(role: CloudRole | null) {
      if (disposed || access === role) return
      access = role
@@ -126,6 +179,17 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
       showRole(await cloudRole(room, client))
      } catch (error) {
       if (!(error instanceof CloudAccessDenied)) throw error
+      // The browser may have lost its sign-in while the invitation still works. A removed member is refused here too.
+      if (!rejoined) {
+       try {
+        const joined = await resolveCloudRoom(token, client)
+        rejoined = true
+        if (joined === room) return showRole(await cloudRole(room, client))
+       } catch (cause) {
+        if (!(cause instanceof CloudRoomNotFound || cause instanceof CloudAccessDenied)) throw cause
+        rejoined = true
+       }
+      }
       showRole(null)
       throw new CloudSyncRequestError(403)
      }
@@ -142,7 +206,7 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
      if (unbind) boardStore._flushHistory()
      try {
       Y.applyUpdate(document, update, origin)
-      moveLegacyPdfsToBoard(document, room)
+      moveLegacyPdfs()
       try { localStorage.setItem(key, room) } catch { /* Storage may be unavailable. */ }
       mountStore()
      } catch (cause) {
@@ -164,7 +228,7 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
      })
     }, {
      generation: knownGeneration,
-     base,
+     base: copy.base,
      flush: () => boardStore._flushHistory(),
      adopt: generation => rememberGeneration(room, { generation, name }),
      switch: change => {
@@ -190,11 +254,14 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
      const nextName = 'physics-board-cloud-' + room + '-g' + change.generation
      const nextIdb = new IndexeddbPersistence(nextName, change.doc)
      const nextBase = new IndexeddbPersistence(nextName + '-base', change.base)
-     outdated.push({ idb, baseIdb, docs: [change.previous, change.previousBase] })
+     outdated.push({ idb, baseIdb, docs: [change.previous, change.previousBase], release })
+     release = holdCopy(nextName)
      idb = nextIdb
      baseIdb = nextBase
      try {
-      await Promise.all([nextIdb.whenSynced, nextBase.whenSynced])
+      await Promise.all([opened(nextIdb), opened(nextBase)])
+      watchWrites(nextIdb)
+      watchWrites(nextBase)
       await Promise.all([confirmLocalCopy(nextIdb), confirmLocalCopy(nextBase)])
       if (disposed || idb !== nextIdb) return
       name = nextName
@@ -203,13 +270,53 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
       removeOutdated()
      } catch {
       // The earlier copy is kept; the next visit merges it again.
+      if (!disposed) onLocalFailure?.()
      }
     }
 
     function removeOutdated() {
      if (switching || !confirmed || !outdated.length || localGeneration(room)?.name !== name) return
-     for (const copy of outdated.splice(0)) {
-      void Promise.all([copy.idb?.clearData(), copy.baseIdb?.clearData()]).catch(() => {}).finally(() => copy.docs.forEach(item => item.destroy()))
+     for (const copy of outdated.splice(0)) void removeCopy(copy).catch(() => {/* The copy stays on the device. */})
+    }
+
+    async function removeCopy(copy: (typeof outdated)[number]) {
+     const [previous] = copy.docs
+     if (copy.idb && adoptLeftovers(previous, await storedCopy(copy.idb))) {
+      // Remove the copy after the server confirms these edits as well.
+      if (disposed) void Promise.all([copy.idb.destroy(), copy.baseIdb?.destroy(), copy.release()])
+      else outdated.push(copy)
+      return
+     }
+     await copy.release()
+     const clear = async () => {
+      await Promise.all([copy.idb?.clearData(), copy.baseIdb?.clearData()])
+     }
+     // Another tab may still write to this copy; the last tab to leave it removes it.
+     if (navigator.locks) await navigator.locks.request('physics-board-copy-' + copy.idb?.name, { ifAvailable: true }, lock => lock ? clear() : undefined)
+     else await clear()
+     copy.docs.forEach(item => item.destroy())
+    }
+
+    /** Move edits another tab left in an earlier copy to the current document. Returns whether there were any. */
+    function adoptLeftovers(previous: Y.Doc, storedDoc: Y.Doc): boolean {
+     const next = new Y.Doc()
+     try {
+      if (disposed || !unsavedUpdate(storedDoc, previous)) return false
+      boardStore._flushHistory()
+      const rebased = rebasedDocument(Y.encodeStateAsUpdate(document), readSide(previous), readSide(storedDoc))
+      Y.applyUpdate(previous, Y.encodeStateAsUpdate(storedDoc))
+      Y.applyUpdate(next, Y.encodeStateAsUpdate(rebased.doc))
+      rebased.doc.destroy()
+      // Applied as an update from elsewhere, so the editor shows it and the log sends it.
+      if (rebased.changed) {
+       confirmed = false
+       Y.applyUpdate(document, Y.encodeStateAsUpdate(next, Y.encodeStateVector(document)), 'other-tab')
+      }
+      if (rebased.conflicts.length) onConflicts?.(rebased.conflicts)
+      return rebased.changed
+     } finally {
+      next.destroy()
+      storedDoc.destroy()
      }
     }
 
@@ -217,7 +324,8 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
      unbind = bindCloudStore(document, boardStore, { merge })
      const materials = new CloudMaterials(document, room, client, active, async () => {
       boardStore._flushHistory()
-      const working = idb!, baseline = baseIdb!
+      const working = idb, baseline = baseIdb
+      if (!working || !baseline) throw new Error('Локальная копия недоступна')
       await Promise.all([confirmLocalCopy(working), confirmLocalCopy(baseline)])
       if (disposed || working !== idb || !active.currentGeneration) throw new Error('Доска изменилась')
       rememberGeneration(room, { generation: active.currentGeneration, name: working.name })
@@ -229,7 +337,7 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
 
     function mountStore() {
      if (unbind) return
-     moveLegacyPdfsToBoard(document, room)
+     moveLegacyPdfs()
      bindDocument(false)
      const presenceId = InstancePresenceRecordType.createId(crypto.randomUUID())
      stopPresence = react('sync cloud presence', () => {
@@ -267,7 +375,7 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
    stopMaterials?.()
    void (async () => {
     await log?.stop()
-    await Promise.all([idb?.destroy(), baseIdb?.destroy(), ...outdated.flatMap(copy => [copy.idb?.destroy(), copy.baseIdb?.destroy()])])
+    await Promise.all([idb?.destroy(), baseIdb?.destroy(), ...outdated.flatMap(copy => [copy.idb?.destroy(), copy.baseIdb?.destroy(), copy.release()]), release()])
     doc?.destroy()
     base?.destroy()
    })()
@@ -278,7 +386,7 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
  if(error===outdatedMessage)return <div className="sync-status" role="alert"><p>{error}</p><button type="button" onClick={()=>location.reload()}>Обновить страницу</button></div>
  if(error)return <div className="sync-status" role="alert">{error}</div>
  if(!store)return <div className="sync-status" role="status">Подключение к облачной комнате…</div>
- return <Tldraw licenseKey={process.env.NEXT_PUBLIC_TLDRAW_LICENSE_KEY} hideUi store={store} shapeUtils={boardShapeUtils} components={components} onMount={onMount}/>
+ return <Tldraw licenseKey={process.env.NEXT_PUBLIC_TLDRAW_LICENSE_KEY} hideUi store={store} shapeUtils={boardShapeUtils} components={components} options={boardEditorOptions} onMount={onMount}/>
 }
 
 /** Copy files on the board to the private bucket before publishing an invitation. */

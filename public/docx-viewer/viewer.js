@@ -4,9 +4,13 @@
  'use strict'
  var maxEntries = 4000
  var maxUnpackedBytes = 160 * 1024 * 1024
+ // Every participant lays the document out on opening the board, and its text and tables
+ // are what takes the time. This is thousands of ordinary pages.
+ var maxMarkupBytes = 30 * 1024 * 1024
  var body = document.getElementById('document')
  var started = false
  var pages = []
+ var omitted = 0
 
  function send(message) { parent.postMessage(message, '*') }
 
@@ -24,12 +28,14 @@
  document.addEventListener('submit', function (event) { event.preventDefault() }, true)
 
  function checkArchive(zip) {
-  var entries = 0, unpacked = 0
-  zip.forEach(function (_path, file) {
+  var entries = 0, unpacked = 0, markup = 0
+  zip.forEach(function (path, file) {
+   var size = file._data && typeof file._data.uncompressedSize === 'number' ? file._data.uncompressedSize : 0
    entries++
-   unpacked += file._data && typeof file._data.uncompressedSize === 'number' ? file._data.uncompressedSize : 0
+   unpacked += size
+   if (/\.(xml|rels)$/i.test(path)) markup += size
   })
-  if (entries > maxEntries || unpacked > maxUnpackedBytes) throw new Error('too-large')
+  if (entries > maxEntries || unpacked > maxUnpackedBytes || markup > maxMarkupBytes) throw new Error('too-large')
  }
 
  // Word often writes both a manual break and a lastRenderedPageBreak at
@@ -149,6 +155,7 @@
   }
   const doc = await window.docx.parseAsync(bytes, options)
   const alignReferences = await window.prepareWordExtras?.(doc, zip, options)
+  omitted += window.countMissingCharts?.(doc) || 0
   normalizeBreaks(doc.documentPart.body)
   for (const part of doc.parts) {
    if (part.rootElement) markPageFields(part.rootElement)
@@ -161,7 +168,7 @@
  // Word stores explicit breaks and sometimes the page breaks of its last
  // layout. For flowing text, cut between lines using the browser's layout.
  async function paginate() {
-  await Promise.all(Array.from(body.querySelectorAll('img'), img => img.decode().catch(() => {})))
+  await Promise.all(Array.from(body.querySelectorAll('img'), img => img.decode().catch(() => { omitted++ })))
   await document.fonts.ready
   for (const section of body.querySelectorAll('.docx-wrapper > section.docx')) {
    if (!section.style.width) section.style.width = '794px'
@@ -200,7 +207,7 @@
    }
   }
   if (!pages.length) throw new Error('invalid')
-  send({ type: 'pages', count: pages.length })
+  send({ type: 'pages', count: pages.length, omitted })
  }
 
  async function paint(index, request) {

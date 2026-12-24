@@ -57,9 +57,10 @@ export function isBoardFile(file: File) {
  return isPdfFile(file) || !file.type.startsWith('image/')
 }
 
-export function removeUnusedPdfAssets({ store }: TLStoreSnapshot) {
- const ids = new Set(Object.values(store).flatMap(record => record.typeName === 'shape' && record.type === 'pdf' ? [record.props.assetId] : []))
+/** The editor keeps files of deleted objects for undo. They must not be shared with a room. */
+export function removeUnusedAssets({ store }: TLStoreSnapshot) {
+ const ids = new Set(Object.values(store).flatMap(record => record.typeName === 'shape' && 'assetId' in record.props ? [record.props.assetId] : []))
  for (const record of Object.values(store)) {
-  if (record.typeName === 'asset' && isFileAsset(record) && !ids.has(record.id)) delete store[record.id]
+  if (record.typeName === 'asset' && !ids.has(record.id)) delete store[record.id]
  }
 }

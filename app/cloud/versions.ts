@@ -73,7 +73,12 @@ export function moveContents(contents: ReturnType<typeof versionContents>, copie
  for (const record of Object.values(records)) {
   if (record.typeName !== 'asset') continue
   const props = record.props as { src?: string | null; name?: string; title?: string }
-  if (!props.src?.startsWith('asset:cloud/')) continue
+  if (!props.src) {
+   // The version was saved before this file finished uploading.
+   if (record.type !== 'bookmark' || typeof record.meta.mimeType === 'string') missing.push(props.title || props.name || 'Файл')
+   continue
+  }
+  if (!props.src.startsWith('asset:cloud/')) continue
   const target = copied.get(props.src.slice('asset:cloud/'.length))
   if (target) props.src = 'asset:cloud/' + target
   else {

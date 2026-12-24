@@ -6,7 +6,12 @@
  * the board.
  */
 export function GET(request: Request) {
- const origin = new URL(request.url).origin
+ // Next.js rewrites 127.0.0.1 to localhost in request.url, and a proxy may end HTTPS.
+ // The policy must name the address the browser actually uses.
+ const url = new URL(request.url)
+ const host = request.headers.get('x-forwarded-host') ?? request.headers.get('host') ?? ''
+ const protocol = request.headers.get('x-forwarded-proto') ?? url.protocol.slice(0, -1)
+ const origin = /^[a-z0-9.-]+(:\d+)?$/i.test(host) && /^https?$/.test(protocol) ? `${protocol}://${host}` : url.origin
  const policy = [
   "default-src 'none'",
   `script-src ${origin}/docx-viewer/`,

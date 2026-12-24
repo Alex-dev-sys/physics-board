@@ -4,8 +4,8 @@ import { useRouter, useSearchParams } from 'next/navigation'
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import { Tldraw, Editor, createShapesForAssets, DEFAULT_MAX_ASSET_SIZE, react as reactToState, useEditor, useValue, type TLGridProps, type TLRecord } from 'tldraw'
 import { addFileToBoard, FileUploadScope } from './pdf-shape'
-import { boardShapeUtils } from './board-shapes'
-import { isBoardFile, isPdfFile, removeUnusedPdfAssets } from './pdf-assets'
+import { boardEditorOptions, boardShapeUtils } from './board-shapes'
+import { isBoardFile, isPdfFile, removeUnusedAssets } from './pdf-assets'
 import { PixelEraser } from './pixel-eraser'
 import { insertPhysicsPreset, type Preset } from './physics-presets'
 import { SyncCanvas, createLocalRoom } from './sync-canvas'
@@ -16,8 +16,8 @@ import { CloudFlushError, type CloudProblem, type CloudSyncStatus } from './clou
 import { failedCards, pendingUploads, settleUploads, subscribeUploads, trackUpload, type PendingUpload } from './pending-uploads'
 import { personalPersistenceKey, savePersonalCopy } from './personal-copy'
 import type { CloudMaterials, SharedMaterial } from './cloud/materials'
-import { boardHref, defaultBoard, defaultBoardId, editorPath, markBoardOpened, memberRoom, memberToken, readBoard, readProfileName, roomToken, sharedBoardTitle, type WorkspaceBoard } from './workspace-data'
-import { watchPersonalBoard } from './personal-board-persistence'
+import { boardHref, defaultBoard, defaultBoardId, editorPath, markBoardOpened, memberRoom, memberToken, readBoard, readProfileName, roomToken, saveBoard, sharedBoardTitle, type WorkspaceBoard } from './workspace-data'
+import { watchPersonalBoard, type PersonalSaveState } from './personal-board-persistence'
 import { ArrowLeft, Eye, FileDown, History, Link2, Minus, Plus, Redo2, Undo2, Upload, Users } from 'lucide-react'
 import { ExportDialog } from './board-ui/export-dialog'
 import { OwnerShareDialog } from './board-ui/owner-share'
@@ -46,6 +46,19 @@ function BoardBackground(){
 }
 const canvasComponents={Background:BoardBackground,Grid:null}
 const noUploads:PendingUpload[]=[]
+const copyNoticeKey='physics-board-copy-notice'
+/** Pasted and cropped images are uploaded by tldraw itself; count them as pending files too. */
+function trackImageUploads(editor:Editor,scope:string,failed:(name:string)=>void){
+ const upload=editor.getAssetForExternalContent.bind(editor)
+ editor.getAssetForExternalContent=info=>{
+  const work=upload(info)
+  if(info.type!=='file')return work
+  // tldraw writes the address to the board right after this promise settles.
+  trackUpload({id:crypto.randomUUID(),name:info.file.name,scope},work.then(()=>new Promise(resolve=>setTimeout(resolve,0))))
+  work.catch(()=>failed(info.file.name))
+  return work
+ }
+}
 export default function BoardRoute(){
  const boardId = useSearchParams().get('id') ?? defaultBoardId
  const board = readBoard(boardId)
@@ -83,7 +96,17 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
  const [cloudToken,setCloudToken]=useState(()=>memberInvite??roomToken(location.hash)), [cloudStatus,setCloudStatus]=useState<CloudSyncStatus|'loading'|'failed'>('loading'), [shareOpen,setShareOpen]=useState(false)
  const [exportOpen,setExportOpen]=useState(false), closeExport=useCallback(()=>setExportOpen(false),[])
  const [historyOpen,setHistoryOpen]=useState(false)
- const [conflicts,setConflicts]=useState<TLRecord[]|null>(null)
+ const [conflicts,setConflicts]=useState<TLRecord[]|null>(null), unresolved=useRef<TLRecord[]|null>(null)
+ unresolved.current=conflicts
+ // A second clash before the first is settled adds to it; the newer version of an object wins.
+ const addConflicts=useCallback((records:TLRecord[])=>{
+  const all=new Map([...unresolved.current??[],...records].map(record=>[record.id,record]))
+  unresolved.current=[...all.values()]
+  setConflicts(unresolved.current)
+ },[])
+ const [personalSave,setPersonalSave]=useState<PersonalSaveState>('saved')
+ const [localFailed,setLocalFailed]=useState(false)
+ const localFailure=useCallback(()=>setLocalFailed(true),[])
  const [cloudAccess,setCloudAccess]=useState<{room:string;role:CloudRole}|null>(null), [follow,setFollow]=useState<FollowState>({available:false,following:false})
  const teacherCamera=useRef<TeacherCamera|null>(null)
  // A viewer of a cloud room sees the board and moves its own camera, nothing else.
@@ -97,6 +120,8 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
  const [copying,setCopying]=useState(false)
  const allUploads=useSyncExternalStore(subscribeUploads,()=>pendingUploads(),()=>noUploads)
  const boardScope=cloudToken??room??persistenceKey
+ const mountScope=useRef(boardScope)
+ mountScope.current=boardScope
  const boardUploads=allUploads.filter(upload=>upload.scope===boardScope)
  const failedFiles=useValue('failed board files',()=>failedCards(editor),[editor,allUploads])
  const hasFailedFiles=failedFiles.length>0||media.some(item=>item.scope===boardScope&&item.upload==='failed')
@@ -115,6 +140,13 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
   return()=>observer.disconnect()
  },[])
  useEffect(()=>()=>urls.current.forEach(URL.revokeObjectURL),[])
+ useEffect(()=>{
+  try{
+   const message=sessionStorage.getItem(copyNoticeKey)
+   sessionStorage.removeItem(copyNoticeKey)
+   if(message)setNotice(message)
+  }catch{/* Storage may be unavailable. */}
+ },[])
  useEffect(()=>{
   const current=new Set(media.map(item=>item.url))
   for(const url of previousMediaUrls.current){
@@ -190,6 +222,7 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
   ed.updateInstanceState({isGridMode:localStorage.getItem('physics-board-grid-snap')!=='false'})
   const profileName=readProfileName()
   if(profileName)ed.user.updateUserPreferences({name:profileName})
+  trackImageUploads(ed,mountScope.current,name=>setNotice('Не удалось загрузить «'+name+'»'))
   setEditor(ed)
   // Tests reach the editor the same way as on the development pages.
   if(process.env.NODE_ENV==='development')(window as unknown as {testEditor:Editor}).testEditor=ed
@@ -197,7 +230,7 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
  },[])
  const mountPersonal=useCallback((ed:Editor)=>{
   personalEditor.current=ed
-  const persistence=watchPersonalBoard(ed,persistenceKey)
+  const persistence=watchPersonalBoard(ed,persistenceKey,setPersonalSave)
   personalPersistence.current=persistence
   mount(ed)
   markBoardOpened(personalBoard)
@@ -255,7 +288,7 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
  const patch=(id:string, changes:Partial<Media>)=>setMedia(m=>m.map(item=>item.id===id?{...item,...changes}:item))
  const focusMedia=(id:string)=>setMedia(current=>{const index=current.findIndex(item=>item.id===id);if(index<0||index===current.length-1)return current;const next=current.slice();const [item]=next.splice(index,1);next.push(item);return next})
  const publishMaterial=async(api:CloudMaterials,id:string,file:File)=>{
-  if(materialApi.current!==api||cancelledMaterials.current.has(id))return
+  if(materialApi.current?.roomId!==api.roomId||cancelledMaterials.current.has(id))return
   const work=sendMaterial(api,id,file)
   if(cloudToken)trackUpload({id,name:file.name,scope:cloudToken},work)
   await work
@@ -265,12 +298,14 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
   let path:string|undefined
   try{
    path=await api.upload(file)
-   if(materialApi.current!==api||cancelledMaterials.current.has(id)){await api.discard(path);return}
-   api.publish({id,name:file.name.slice(0,255),type:file.type,path,page:1})
+   // The board may have been rebuilt during the upload: publish to its current document.
+   const current=materialApi.current
+   if(current?.roomId!==api.roomId||cancelledMaterials.current.has(id)){await api.discard(path);return}
+   current.publish({id,name:file.name.slice(0,255),type:file.type,path,page:1})
    patch(id,{upload:undefined})
   }catch{
    if(path)await api.discard(path)
-   if(materialApi.current!==api||cancelledMaterials.current.has(id))return
+   if(materialApi.current?.roomId!==api.roomId||cancelledMaterials.current.has(id))return
    patch(id,{upload:'failed'})
    throw new Error('Не удалось загрузить «'+file.name+'»')
   }
@@ -309,7 +344,7 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
    const blob=await response.blob()
    await publishMaterial(api,item.id,new File([blob],item.name,{type:item.type}))
   }catch(error){
-   if(materialApi.current!==api||cancelledMaterials.current.has(item.id))throw error
+   if(materialApi.current?.roomId!==api.roomId||cancelledMaterials.current.has(item.id))throw error
    patch(item.id,{upload:'failed'})
    throw new Error('Не удалось загрузить «'+item.name+'»')
   }
@@ -382,7 +417,7 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
   setCreatingRoom(true)
   try{
    const original=structuredClone(editor.store.getStoreSnapshot())
-   removeUnusedPdfAssets(original)
+   removeUnusedAssets(original)
    for(const record of Object.values(original.store)){
     if(record.typeName==='asset'&&record.type==='video')throw new Error('Перенос видео в облачную комнату пока не поддерживается')
    }
@@ -394,6 +429,7 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
    setEditor(null)
    setRoom(null)
    history.replaceState(null,'',location.pathname+location.search+'#cloud='+created.token)
+   saveBoard({id:created.token,kind:'cloud',title:personalBoard.title,openedAt:Date.now()})
    setCloudTitle(personalBoard.title)
    setCloudToken(created.token)
   }catch(error){
@@ -425,8 +461,8 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
  }
  const cloudState=(status:CloudSyncStatus|'loading'|'failed')=>{setCloudStatus(status);if(status==='failed'){setCreatingRoom(false);pendingCloudShare.current=false}}
  const uploadingFiles=boardUploads.length>0||media.some(item=>item.scope===boardScope&&item.upload==='uploading')
- const cloudLabel=cloudStatus==='saved'?(uploadingFiles?'Загрузка файлов…':'Сохранено в облаке'):cloudStatus==='syncing'?'Сохранение…':cloudStatus==='offline'?'Нет соединения · ожидаем синхронизации':cloudStatus==='denied'?(cloudAccess?.role==='viewer'?'Только просмотр · ваши неотправленные правки в этом браузере':'Нет доступа к комнате'):cloudStatus==='too-large'?'Доска больше облачного лимита':cloudStatus==='invalid'?'Облако не приняло изменения':cloudStatus==='failed'?'Ошибка подключения':'Подключение…'
- const shownStatus=hasFailedFiles?'invalid':cloudToken?(cloudStatus==='saved'&&uploadingFiles?'syncing':cloudStatus):room?'local':uploadingFiles?'syncing':'saved'
+ const cloudLabel=cloudStatus==='saved'?(uploadingFiles?'Загрузка файлов…':'Сохранено в облаке'):cloudStatus==='syncing'?'Сохранение…':cloudStatus==='offline'?(localFailed?'Нет соединения · правки не записаны на устройстве, не закрывайте вкладку':'Нет соединения · ожидаем синхронизации'):cloudStatus==='denied'?(cloudAccess?.role==='viewer'?'Только просмотр · ваши неотправленные правки в этом браузере':'Нет доступа к комнате'):cloudStatus==='too-large'?'Доска больше облачного лимита':cloudStatus==='invalid'?'Облако не приняло изменения':cloudStatus==='failed'?'Ошибка подключения':'Подключение…'
+ const shownStatus=hasFailedFiles?'invalid':cloudToken?(cloudStatus==='saved'&&uploadingFiles?'syncing':cloudStatus):room?'local':personalSave==='failed'?'invalid':uploadingFiles||personalSave==='saving'?'syncing':'saved'
  const retrySync=()=>{void materialApi.current?.flush().catch(()=>{/* The status shows what went wrong. */})}
  const saveConflicts=async()=>{
   if(!editor||copying||!conflicts)return
@@ -445,10 +481,11 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
   if(!editor||copying)return
   setCopying(true)
   try{
-   const {board,missing}=await savePersonalCopy(editor,cloudToken?cloudTitle:personalBoard.title)
+   const {board,missing}=await savePersonalCopy(editor,cloudToken?cloudTitle:personalBoard.title,[],undefined,mediaRef.current.filter(item=>item.scope===boardScope))
    setLeaving(null)
-   router.push(boardHref(board))
-   setNotice(missing.length?'Копия сохранена без файлов: '+missing.join(', '):'Копия сохранена на этом устройстве')
+   try{sessionStorage.setItem(copyNoticeKey,missing.length?'Копия сохранена без файлов: '+missing.join(', '):'Копия сохранена на этом устройстве')}catch{/* The copy opens without the message. */}
+   // A full load: the router changes the address after the new board has read the room from the old one.
+   location.assign(boardHref(board))
   }catch{
    setNotice('Не удалось сохранить копию на устройстве')
   }finally{
@@ -488,6 +525,8 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
     await api.flush()
    }
    await personalPersistence.current?.flush()
+   // Sending the last edits may have revealed a clash. Its dialog is the only way to keep the local version.
+   if(unresolved.current){setLeaving(null);return}
    if(files.length){
     if(cloud)await materialApi.current!.saveLocally()
     setLeaving({target,phase:'problem',problem:'uploads',files,localSaved:true})
@@ -518,20 +557,21 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
   try{await personalPersistence.current?.flush()}catch{/* The personal board was not changed in the room. */}
   finishLeaving(target)
  }
+ const onlyInTab=boardUploads.length>0||(cloudToken?localFailed&&cloudStatus!=='saved':!room&&personalSave==='failed')
  useEffect(()=>{
-  if(!boardUploads.length)return
-  // File bytes being uploaded live only in this tab until the upload ends.
+  if(!onlyInTab)return
+  // File bytes being uploaded, and edits the browser could not store, live only in this tab.
   const warn=(event:BeforeUnloadEvent)=>{event.preventDefault()}
   window.addEventListener('beforeunload',warn)
   return()=>window.removeEventListener('beforeunload',warn)
- },[boardUploads.length])
+ },[onlyInTab])
  return <main className="workspace" data-background={background} data-grid={grid ? "visible" : "hidden"} data-grid-style={gridStyle} onDragEnter={e=>{e.preventDefault();dragDepth.current++;setDragging(true)}} onDragOver={e=>e.preventDefault()} onDragLeave={e=>{e.preventDefault();dragDepth.current--;if(dragDepth.current<=0){dragDepth.current=0;setDragging(false)}}} onDropCapture={e=>{dragDepth.current=0;setDragging(false);if(readonly){e.preventDefault();e.stopPropagation();return}if(!Array.from(e.dataTransfer.files).some(isBoardFile))return;e.preventDefault();e.stopPropagation();addFiles(e.dataTransfer.files,{x:e.clientX,y:e.clientY})}} onDrop={e=>{e.preventDefault();if(e.dataTransfer.files.length)addFiles(e.dataTransfer.files)}}>
   <FileUploadScope.Provider value={boardScope}>
   <div className="canvas" ref={canvasContainer}>
    {(!room&&!cloudToken||personalEditor.current)&&<div className="personal-canvas" inert={!!(room||cloudToken)} style={{visibility:room||cloudToken?'hidden':undefined}}>
-    <Tldraw licenseKey={process.env.NEXT_PUBLIC_TLDRAW_LICENSE_KEY} hideUi components={canvasComponents} persistenceKey={persistenceKey} shapeUtils={boardShapeUtils} onMount={mountPersonal}/>
+    <Tldraw licenseKey={process.env.NEXT_PUBLIC_TLDRAW_LICENSE_KEY} hideUi components={canvasComponents} persistenceKey={persistenceKey} shapeUtils={boardShapeUtils} options={boardEditorOptions} onMount={mountPersonal}/>
    </div>}
-   {cloudToken?<CloudCanvas key={cloudToken} token={cloudToken} onMount={mount} components={canvasComponents} onStatus={cloudState} onReady={cloudReady} onMaterials={receiveMaterials} onConflicts={setConflicts} onAccess={(room,role)=>setCloudAccess(role?{room,role}:null)}/>:room?<SyncCanvas token={room} onMount={mount} components={canvasComponents}/>:null}
+   {cloudToken?<CloudCanvas key={cloudToken} token={cloudToken} onMount={mount} components={canvasComponents} onStatus={cloudState} onReady={cloudReady} onMaterials={receiveMaterials} onConflicts={addConflicts} onLocalFailure={localFailure} onAccess={(room,role)=>setCloudAccess(role?{room,role}:null)}/>:room?<SyncCanvas token={room} onMount={mount} components={canvasComponents}/>:null}
   </div>
   </FileUploadScope.Provider>
   <header className="topbar">
@@ -541,7 +581,7 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
     <span className="board-status-row">
      <span className="board-status" role="status" data-status={shownStatus}>
       <span className="status-dot" aria-hidden="true"/>
-      <span>{hasFailedFiles ? 'Не все файлы загружены' : cloudToken ? cloudLabel : room ? 'Комната на этом компьютере' : uploadingFiles ? 'Сохранение файлов…' : 'Сохранено на устройстве'}</span>
+      <span>{hasFailedFiles ? 'Не все файлы загружены' : cloudToken ? cloudLabel : room ? 'Комната на этом компьютере' : uploadingFiles ? 'Сохранение файлов…' : personalSave === 'failed' ? 'Не удалось сохранить на устройстве' : personalSave === 'saving' ? 'Сохранение…' : 'Сохранено на устройстве'}</span>
      </span>
      {cloudToken && cloudStatus === 'offline' && <button type="button" className="status-action" onClick={retrySync}>Повторить</button>}
      {cloudToken && cloudStatus === 'denied' && !editor && <button type="button" className="status-action" onClick={() => location.reload()}>Войти заново</button>}
@@ -587,7 +627,7 @@ function Board({personalBoard,memberInvite}:{personalBoard: WorkspaceBoard;membe
   {licenseBlocked&&<div className="license-notice" role="alert"><div><strong>Доска временно недоступна</strong><p>Лицензия редактора не активна. Пожалуйста, сообщите владельцу доски.</p></div></div>}
   {creatingRoom&&<div className="room-creating" role="status">Создаём комнату и сохраняем материалы…</div>}{shareOpen&&cloudToken&&cloudAccess&&(cloudAccess?.role==='owner'
    ?<OwnerShareDialog room={cloudAccess.room} editorToken={cloudToken} linkFor={token=>`${location.origin}${editorPath}#cloud=${token}`} close={()=>setShareOpen(false)} notify={setNotice}/>
-   :<ShareDialog link={cloudLink} roleKnown={!!cloudAccess} close={()=>setShareOpen(false)} notify={setNotice}/>)}{dragging&&<div className="drop-overlay"><div><Upload size={30}/><strong>Отпустите файл здесь</strong><span>Файл появится на доске</span></div></div>}{leaving&&<LeaveDialog state={leaving} copying={copying} stay={()=>setLeaving(null)} retry={()=>void leave(leaving.target)} leave={()=>void leaveWithLocalCopy(leaving.target)} saveCopy={()=>void saveCopy()}/>}{conflicts&&<ConflictDialog count={conflicts.length} copying={copying} close={()=>setConflicts(null)} saveCopy={()=>void saveConflicts()}/>}{historyOpen&&cloudAccess?.role==='owner'&&<VersionsDialog room={cloudAccess.room} editorPath={editorPath} close={()=>setHistoryOpen(false)} notify={setNotice}/>}{exportOpen&&editor&&<ExportDialog editor={editor} title={cloudToken ? cloudTitle : personalBoard.title} close={closeExport}/>}{notice&&<div className="toast">{notice}</div>}
+   :<ShareDialog link={cloudLink} roleKnown={!!cloudAccess} close={()=>setShareOpen(false)} notify={setNotice}/>)}{dragging&&<div className="drop-overlay"><div><Upload size={30}/><strong>Отпустите файл здесь</strong><span>Файл появится на доске</span></div></div>}{leaving&&<LeaveDialog state={leaving} copying={copying} stay={()=>setLeaving(null)} retry={()=>void leave(leaving.target)} leave={()=>void leaveWithLocalCopy(leaving.target)} saveCopy={()=>void saveCopy()}/>}{conflicts&&<ConflictDialog count={conflicts.length} copying={copying} close={()=>setConflicts(null)} saveCopy={()=>void saveConflicts()}/>}{historyOpen&&cloudAccess?.role==='owner'&&<VersionsDialog room={cloudAccess.room} title={cloudTitle} editorPath={editorPath} close={()=>setHistoryOpen(false)} notify={setNotice}/>}{exportOpen&&editor&&<ExportDialog editor={editor} title={cloudToken ? cloudTitle : personalBoard.title} close={closeExport}/>}{notice&&<div className="toast">{notice}</div>}
  </main>
 }
 

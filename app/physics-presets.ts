@@ -123,10 +123,11 @@ export function insertPhysicsPreset(editor: Editor, kind: Preset, center: VecLik
   }
   editor.markHistoryStoppingPoint('Добавить заготовку')
   editor.createShapes(shapes)
+  // tldraw groups shapes only while the select tool is active.
+  editor.setCurrentTool('select')
   if (ids.length > 1) {
     editor.groupShapes(ids)
   } else {
     editor.select(...ids)
   }
-  editor.setCurrentTool('select')
 }

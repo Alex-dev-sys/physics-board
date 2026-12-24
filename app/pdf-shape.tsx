@@ -139,14 +139,16 @@ export async function addFileToBoard(editor: Editor, file: File, center: VecLike
 }
 
 async function uploadCard(editor: Editor, asset: ReturnType<typeof createFileAsset>, file: File, scope: string) {
+ // Another participant may have attached the file again while this upload was running.
+ const needsFile = () => !editor.isDisposed && !!editor.getAsset(asset.id) && !editor.getAsset(asset.id)!.props.src
  // The upload counts as pending until the file's address is on the board.
  const upload = (async () => {
   try {
    const source = !isPdfAsset(asset) || file.type === pdfMimeType ? file : new File([file], file.name, { type: pdfMimeType })
    const { src } = await editor.uploadAsset(asset, source)
-   if (!editor.isDisposed && editor.getAsset(asset.id)) editor.updateAssets([{ ...asset, props: { ...asset.props, src } }])
+   if (needsFile()) editor.updateAssets([{ ...asset, props: { ...asset.props, src } }])
   } catch {
-   if (!editor.isDisposed && editor.getAsset(asset.id)) editor.updateAssets([{ ...asset, meta: { ...asset.meta, uploadFailed: true } }])
+   if (needsFile()) editor.updateAssets([{ ...asset, meta: { ...asset.meta, uploadFailed: true } }])
    throw new Error(`Не удалось загрузить «${file.name}»`)
   }
  })()
@@ -483,7 +485,10 @@ function DocumentOnBoard({ shape }: { shape: PdfShape }) {
  const name = file?.props.title || kind
  const page = Math.max(1, Math.min(shape.props.page, doc?.numPages ?? shape.props.page))
  const ready = !!doc && rendered?.doc === doc && rendered.page === page
- const status = error || (file?.meta.uploadFailed ? 'Не удалось загрузить ' + kind : !file ? 'Файл недоступен' : !h || !doc ? 'Обрабатывается…' : '')
+ const readonly = useValue('document read only', () => editor.getIsReadonly(), [editor])
+ // A viewer cannot store the page height, so an unmeasured document stays a card that can be downloaded.
+ const omitted = doc instanceof WordPages ? doc.omitted : 0
+ const status = error || (file?.meta.uploadFailed ? 'Не удалось загрузить ' + kind : !file ? 'Файл недоступен' : !h && !readonly || !doc ? 'Обрабатывается…' : '')
 
  // A large texture scaled down by the board can lose thin strokes. Filter it
  // at display resolution, keeping the original pixels for crops and zoom.
@@ -662,8 +667,8 @@ function DocumentOnBoard({ shape }: { shape: PdfShape }) {
    </div>
   </div>
   {selected && ready && !compact && !shape.isLocked && <div className="board-pdf-handles" aria-hidden="true"><i/><i/><i/><i/></div>}
-  {selected && (h > 0 || status !== 'Обрабатывается…' && !!status) && <PdfToolbar shapeId={id} name={name} compact={compact} page={page} pages={doc?.numPages} ready={ready && !compact} busy={busy}
-   cropping={cropping} canCrop={!!area && area.w > 5 && area.h > 5} message={actionMessage}
+  {selected && (h > 0 || readonly && !!doc || status !== 'Обрабатывается…' && !!status) && <PdfToolbar shapeId={id} name={name} compact={compact} page={page} pages={doc?.numPages} ready={ready && !compact} busy={busy}
+   cropping={cropping} canCrop={!!area && area.w > 5 && area.h > 5} message={actionMessage || (omitted ? `Не показаны рисунки и диаграммы: ${omitted}. Скачайте оригинал, чтобы увидеть их.` : '')}
    canDownload={!!file?.props.src} retry={error ? () => setAttempt(value => value + 1) : undefined}
    openWord={word ? () => setPreviewing(true) : undefined}
    setCompact={value => update(viewMode(shape, value, word))} goToPage={value => update({ page: value })} exportImage={() => void exportImage()}

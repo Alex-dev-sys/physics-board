@@ -1,4 +1,4 @@
-import { b64Vecs, Box, createShapeId, getPointsFromDrawSegments, StateNode, type Editor, type TLDrawShape, type TLHighlightShape, type VecModel } from 'tldraw'
+import { b64Vecs, Box, createShapeId, getIndicesBetween, getPointsFromDrawSegments, StateNode, type Editor, type TLDrawShape, type TLHighlightShape, type VecModel } from 'tldraw'
 
 type Stroke = TLDrawShape | TLHighlightShape
 type Point = { x:number; y:number }
@@ -56,13 +56,19 @@ export class PixelEraser extends StateNode {
    if(runs)changes.push({shape,runs})
   }
   if(!changes.length)return
+  // A full page refuses new shapes, and the rest of a split line would vanish.
+  const added=changes.reduce((sum,{runs})=>sum+Math.max(0,runs.length-1),0)
+  if(added&&editor.getCurrentPageShapeIds().size+added>editor.options.maxShapesPerPage)return
   editor.markHistoryStoppingPoint('partial erase')
   editor.run(()=>{
    for(const {shape,runs} of changes){
     if(!runs.length){editor.deleteShape(shape.id);continue}
     const propsFor=(run:VecModel[])=>({...shape.props,segments:[{type:'free' as const,path:b64Vecs.encodePoints(run)}],isComplete:true,...(shape.type==='draw'?{isClosed:false,fill:'none' as const}:{})})
     editor.updateShape({id:shape.id,type:shape.type,props:propsFor(runs[0])})
-    for(const run of runs.slice(1))editor.createShape({id:createShapeId(),type:shape.type,parentId:shape.parentId,x:shape.x,y:shape.y,rotation:shape.rotation,opacity:shape.opacity,props:propsFor(run)})
+    // The pieces stay on the line's layer, below the shapes that covered it.
+    const siblings=editor.getSortedChildIdsForParent(shape.parentId),next=siblings[siblings.indexOf(shape.id)+1],above=next&&editor.getShape(next)
+    const indices=getIndicesBetween(shape.index,above?above.index:undefined,runs.length-1)
+    for(const [i,run] of runs.slice(1).entries())editor.createShape({id:createShapeId(),type:shape.type,index:indices[i],parentId:shape.parentId,x:shape.x,y:shape.y,rotation:shape.rotation,opacity:shape.opacity,props:propsFor(run)})
    }
   })
  }

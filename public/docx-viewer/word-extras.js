@@ -83,6 +83,12 @@
   }
  }
 
+ /** Charts left in the document after the supported ones were replaced; docx-preview drops them silently. */
+ window.countMissingCharts = function (doc) {
+  const charts = doc.documentPart._xmlDocument?.getElementsByTagNameNS(chart, 'chart') || []
+  return Array.from(charts).filter(ref => !ref.closest('AlternateContent')).length
+ }
+
  window.prepareWordExtras = async function (doc, zip, options) {
   const part = doc.documentPart
   const xml = part._xmlDocument

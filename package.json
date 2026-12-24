@@ -7,6 +7,8 @@
     "build": "next build",
     "start": "next start",
     "test": "playwright test",
+    "test:fast": "playwright test --config=playwright.fast.config.ts",
+    "typecheck": "next typegen && tsc --noEmit --incremental false",
     "sync:dev": "node server/sync.mjs",
     "postinstall": "node scripts/copy-pdf-worker.mjs"
   },
@@ -17,7 +19,7 @@
     "@tldraw/tlschema": "4.5.12",
     "browser-image-compression": "^2.0.2",
     "docx-preview": "0.4.1",
-    "katex": "0.16.47",
+    "katex": "0.19.1",
     "lucide-react": "^0.468.0",
     "next": "^16.0.0",
     "pdfjs-dist": "^6.5.438",

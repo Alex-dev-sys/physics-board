@@ -10,7 +10,7 @@ import {
  formulaShapeMigrations, formulaShapeProps, graphShapeMigrations, graphShapeProps, vectorShapeMigrations, vectorShapeProps,
 } from '../pdf-schema.mjs'
 import { ExpressionError, parseExpression, sampleExpression } from './expression'
-import { formatNumber, renderFormula, rotateVector, vectorCaption, vectorValues } from './values'
+import { formatAmount, formatNumber, renderFormula, rotateVector, vectorCaption, vectorValues } from './values'
 
 type Props<T extends Record<string, { validate: (value: unknown) => unknown }>> = { [K in keyof T]: ReturnType<T[K]['validate']> }
 declare module '@tldraw/tlschema' {
@@ -102,25 +102,31 @@ export class VectorShapeUtil extends ShapeUtil<VectorShape> {
  override hideSelectionBoundsBg() { return true }
  override hideSelectionBoundsFg() { return true }
  override getGeometry(shape: VectorShape) {
-  const { dx, dy, label, unit, perCell } = shape.props
+  const { dx, dy, label, unit, perCell, projections } = shape.props
   // Geometry is cached by shape content. Read the page transform reactively
   // so the label hit area follows an edit that changes only rotation.
   const rotation = this.editor.getShape(shape.id)
    ? this.editor.getShapePageTransform(shape.id).rotation()
    : vectorRotation(this.editor, shape)
-  const caption = vectorCaption(label, unit, vectorValues(dx, dy, this.editor.getDocumentSettings().gridSize, perCell, rotation))
+  const values = vectorValues(dx, dy, this.editor.getDocumentSettings().gridSize, perCell, rotation)
+  const caption = vectorCaption(label, unit, values)
   // The caption is drawn upright on the page, so its box is placed in page directions and turned back into the shape's own.
   const page = rotateVector(dx, dy, rotation)
   const place = captionPlace(page.x, page.y)
   // The caption can be clicked too, so a double-click on it opens the editor.
   const width = caption.length * 9.5, height = 24
   const left = place.anchor === 'end' ? place.x - width : place.x, top = place.y - height / 2
-  const corners = [[left, top], [left + width, top], [left + width, top + height], [left, top + height]]
-   .map(([x, y]) => { const local = rotateVector(x, y, -rotation); return new Vec(local.x, local.y) })
-  const label2d = new Polygon2d({ points: corners, isFilled: true })
+  const box = (x0: number, y0: number, w: number, h: number) => new Polygon2d({ isFilled: true, points: [[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]]
+   .map(([x, y]) => { const local = rotateVector(x, y, -rotation); return new Vec(local.x, local.y) }) })
+  const label2d = box(left, top, width, height)
+  // The projection captions belong to the bounds too, or an export would cut them off.
+  const captions = projections ? projectionCaptions(label, page.x, page.y, values).map(item => {
+   const size = item.text.length * 8.5
+   return box(item.anchor === 'middle' ? item.x - size / 2 : item.anchor === 'end' ? item.x - size : item.x, item.y - 12, size, 20)
+  }) : []
   const line = Math.hypot(dx, dy) < 1 ? new Circle2d({ x: -6, y: -6, radius: 6, isFilled: true }) : new Edge2d({ start: new Vec(0, 0), end: new Vec(dx, dy) })
   // tldraw uses the first child's fill for hit priority over a filled shape below.
-  return new Group2d({ children: [label2d, line] })
+  return new Group2d({ children: [label2d, line, ...captions] })
  }
  override getHandles(shape: VectorShape): TLHandle[] {
   return [
@@ -129,7 +135,7 @@ export class VectorShapeUtil extends ShapeUtil<VectorShape> {
   ]
  }
  /** Handles move in the shape's own coordinates; the grid lines they snap to run along the page. */
- override onHandleDrag(shape: VectorShape, { handle }: TLHandleDragInfo<VectorShape>) {
+ override onHandleDrag(shape: VectorShape, { handle, initial = shape }: TLHandleDragInfo<VectorShape>) {
   const grid = this.editor.getInstanceState().isGridMode ? this.editor.getDocumentSettings().gridSize : 0
   const snap = (value: number) => grid ? Math.round(value / grid) * grid : value
   const rotation = vectorRotation(this.editor, shape)
@@ -138,11 +144,13 @@ export class VectorShapeUtil extends ShapeUtil<VectorShape> {
    const local = rotateVector(snap(page.x), snap(page.y), -rotation)
    return { ...shape, props: { ...shape.props, dx: local.x, dy: local.y } }
   }
-  // Moving the start keeps the end where it is on the page.
+  // Moving the start keeps the end where it is on the page. The handle is given in the
+  // coordinates the shape had when the drag began, and the shape has moved since.
   const parent = this.editor.getShapeParentTransform(shape)
   const toPage = Mat.Compose(parent, Mat.Translate(shape.x, shape.y), Mat.Rotate(shape.rotation))
-  const start = Mat.applyToPoint(toPage, { x: handle.x, y: handle.y })
   const end = Mat.applyToPoint(toPage, { x: shape.props.dx, y: shape.props.dy })
+  const along = rotateVector(initial.props.dx - handle.x, initial.props.dy - handle.y, rotation)
+  const start = { x: end.x - along.x, y: end.y - along.y }
   const snapped = { x: snap(start.x), y: snap(start.y) }
   const origin = Mat.applyToPoint(Mat.Inverse(parent), snapped)
   const local = rotateVector(end.x - snapped.x, end.y - snapped.y, -rotation)
@@ -176,6 +184,15 @@ function captionPlace(dx: number, dy: number): { x: number; y: number; anchor: '
  return { x: dx / 2 + nx * 22 * side, y: dy / 2 + ny * 22 * side, anchor: nx * side >= 0 ? 'start' : 'end' }
 }
 
+/** Captions of the projections, in page directions from the vector's start. */
+function projectionCaptions(label: string, dx: number, dy: number, values: { fx: number; fy: number }) {
+ const name = label || 'F'
+ const captions: { key: string; text: string; x: number; y: number; anchor: 'start' | 'middle' | 'end' }[] = []
+ if (Math.abs(dx) > 1) captions.push({ key: 'x', text: `${name}ₓ = ${formatAmount(values.fx)}`, x: dx / 2, y: dy < 0 ? 18 : -8, anchor: 'middle' })
+ if (Math.abs(dy) > 1) captions.push({ key: 'y', text: `${name}ᵧ = ${formatAmount(values.fy)}`, x: dx < 0 ? 8 : -8, y: dy / 2, anchor: dx < 0 ? 'start' : 'end' })
+ return captions
+}
+
 /**
  * The total rotation of a vector on the page in radians: its own and that of the
  * groups and frames it is in. Works for a record that is not in the store yet.
@@ -206,7 +223,6 @@ function VectorDrawing({ shape, theme, gridSize, rotation }: { shape: VectorShap
  const muted = getColorValue(theme, 'grey', 'solid')
  const length = Math.hypot(dx, dy)
  const place = captionPlace(dx, dy)
- const name = label || 'F'
  return <g transform={rotation ? `rotate(${-rotation * 180 / Math.PI})` : undefined}>
   {projections && length > 0 && <g stroke={muted} strokeWidth={1.5} fill="none">
    <line x1={dx} y1={dy} x2={dx} y2={0} strokeDasharray="5 5"/>
@@ -215,8 +231,7 @@ function VectorDrawing({ shape, theme, gridSize, rotation }: { shape: VectorShap
    {Math.abs(dy) > 1 && <><line x1={0} y1={0} x2={0} y2={dy} strokeWidth={2}/><polygon points={arrowHead(0, 0, 0, dy, 9)} fill={muted} stroke="none"/></>}
   </g>}
   {projections && length > 0 && <g fill={muted} fontSize={14} fontFamily={sansFont}>
-   {Math.abs(dx) > 1 && <text x={dx / 2} y={dy < 0 ? 18 : -8} textAnchor="middle">{`${name}ₓ = ${formatNumber(values.fx)}`}</text>}
-   {Math.abs(dy) > 1 && <text x={dx < 0 ? 8 : -8} y={dy / 2} textAnchor={dx < 0 ? 'start' : 'end'} dominantBaseline="middle">{`${name}ᵧ = ${formatNumber(values.fy)}`}</text>}
+   {projectionCaptions(label, dx, dy, values).map(item => <text key={item.key} x={item.x} y={item.y} textAnchor={item.anchor} dominantBaseline={item.key === 'y' ? 'middle' : undefined}>{item.text}</text>)}
   </g>}
   {length > 0
    ? <><line x1={0} y1={0} x2={dx} y2={dy} stroke={stroke} strokeWidth={3} strokeLinecap="round"/><polygon points={arrowHead(0, 0, dx, dy, 16)} fill={stroke}/></>
@@ -279,10 +294,17 @@ export function layoutGraph(props: GraphShape['props']) {
   return values
  }
  const xs = lines(xMin, xMax), ys = lines(yMin, yMax)
+ // Enough decimals to tell neighbouring lines apart: a step of 0.001 needs three.
+ const digits = (values: number[]) => {
+  const gap = values.length > 1 ? Math.abs(values[1] - values[0]) : Math.abs(values[0] ?? 1)
+  return gap > 0 ? Math.max(2, Math.min(12, 1 - Math.floor(Math.log10(gap)))) : 2
+ }
  const every = (values: number[]) => Math.max(1, Math.ceil(values.length / 10))
  let segments: { x: number; y: number }[][] = []
  let error = ''
  try {
+  // Two people can each move one bound; together the range may become empty.
+  if (xMin === xMax || yMin === yMax) throw new ExpressionError('Границы графика совпадают')
   const parsed = parseExpression(expression)
   // Keep far-away values finite in screen space; the plot is clipped to its frame.
   const limit = spanY * 20
@@ -294,8 +316,8 @@ export function layoutGraph(props: GraphShape['props']) {
  return {
   frame: { left, top, width, height },
   xAxis: py(Math.max(yMin, Math.min(yMax, 0))), yAxis: px(Math.max(xMin, Math.min(xMax, 0))),
-  xs: xs.map((value, i) => ({ value, at: px(value), label: i % every(xs) === 0 })),
-  ys: ys.map((value, i) => ({ value, at: py(value), label: i % every(ys) === 0 })),
+  xs: xs.map((value, i) => ({ value, at: px(value), label: i % every(xs) === 0, text: formatNumber(value, digits(xs)) })),
+  ys: ys.map((value, i) => ({ value, at: py(value), label: i % every(ys) === 0, text: formatNumber(value, digits(ys)) })),
   segments, error,
  }
 }
@@ -325,8 +347,8 @@ function GraphDrawing({ shape, theme, clipSuffix = '' }: { shape: GraphShape; th
   <polygon points={arrowHead(frame.left, xAxis, frame.left + frame.width + 10, xAxis, 8)} fill={ink}/>
   <polygon points={arrowHead(yAxis, frame.top + frame.height, yAxis, frame.top - 10, 8)} fill={ink}/>
   <g fill={muted} fontSize={11} fontFamily={sansFont}>
-   {layout.xs.filter(tick => tick.label && tick.value !== 0).map(tick => <text key={'xl' + tick.value} x={tick.at} y={Math.min(frame.top + frame.height, xAxis) + 14} textAnchor="middle">{formatNumber(tick.value)}</text>)}
-   {layout.ys.filter(tick => tick.label && tick.value !== 0).map(tick => <text key={'yl' + tick.value} x={Math.max(frame.left, yAxis) - 5} y={tick.at} textAnchor="end" dominantBaseline="middle">{formatNumber(tick.value)}</text>)}
+   {layout.xs.filter(tick => tick.label && tick.value !== 0).map(tick => <text key={'xl' + tick.value} x={tick.at} y={Math.min(frame.top + frame.height, xAxis) + 14} textAnchor="middle">{tick.text}</text>)}
+   {layout.ys.filter(tick => tick.label && tick.value !== 0).map(tick => <text key={'yl' + tick.value} x={Math.max(frame.left, yAxis) - 5} y={tick.at} textAnchor="end" dominantBaseline="middle">{tick.text}</text>)}
   </g>
   <g fill={ink} fontSize={13} fontWeight={600} fontFamily={sansFont}>
    <text x={frame.left + frame.width} y={xAxis - 8} textAnchor="end">{shape.props.xLabel}</text>

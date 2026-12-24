@@ -41,6 +41,40 @@ function mergeObject(base: Record<string, unknown>, mine: Record<string, unknown
  return { value: result, conflict }
 }
 
+type Links = { parentId?: string; props?: { assetId?: string | null }; fromId?: string; toId?: string }
+const links = (record: TLRecord) => record as unknown as Links
+
+/** What the given records need to be shown, their groups, pages and files, taken from source where records lack them. */
+function missingReferences(needed: TLRecord[], records: Records, source: Records): Records {
+ const found: Records = {}
+ const queue = needed.filter(record => record.typeName === 'shape')
+ for (let record = queue.pop(); record; record = queue.pop()) {
+  for (const id of [links(record).parentId, links(record).props?.assetId]) {
+   if (!id || Object.hasOwn(records, id) || Object.hasOwn(found, id) || !Object.hasOwn(source, id)) continue
+   found[id] = source[id]
+   if (source[id].typeName === 'shape') queue.push(source[id])
+  }
+ }
+ return found
+}
+
+/** Conflicting records with everything needed to rebuild them in a separate copy of the merged board. */
+export function recoverableConflicts(conflicts: TLRecord[], records: Records, mine: Records): TLRecord[] {
+ const kept = new Map(conflicts.map(record => [record.id as string, record]))
+ // Contents of a group or frame the server deleted.
+ for (let grown = true; grown;) {
+  grown = false
+  for (const record of Object.values(mine)) {
+   const parent = record.typeName === 'shape' ? links(record).parentId : undefined
+   if (!parent || kept.has(record.id) || Object.hasOwn(records, record.id) || !kept.has(parent)) continue
+   kept.set(record.id, record)
+   grown = true
+  }
+ }
+ for (const [id, record] of Object.entries(missingReferences([...kept.values()], records, mine))) if (!kept.has(id)) kept.set(id, record)
+ return [...kept.values()]
+}
+
 /**
  * Three-way merge of whole board states. base is the last state the server
  * confirmed to this browser, mine is this browser's copy, theirs is the new
@@ -67,12 +101,17 @@ export function rebaseBoard(base: Side, mine: Side, theirs: Side): RebaseResult 
   }
   if (value) records[id] = value
  }
+ // One side may delete a file, group or page the other side has just used again.
+ Object.assign(records, missingReferences(Object.values(records), records, { ...base.records, ...mine.records }))
+ for (const record of Object.values(records)) {
+  if (record.typeName === 'binding' && [links(record).fromId, links(record).toId].some(id => !id || !Object.hasOwn(records, id))) delete records[record.id]
+ }
  const materials: Materials = {}
  for (const id of new Set([...Object.keys(base.materials), ...Object.keys(mine.materials), ...Object.keys(theirs.materials)])) {
   const merged = mergeValue(base.materials[id], mine.materials[id], theirs.materials[id])
   if (merged.value !== undefined) materials[id] = merged.value
  }
- return { records, materials, conflicts }
+ return { records, materials, conflicts: recoverableConflicts(conflicts, records, mine.records) }
 }
 
 export function readSide(doc: Y.Doc): Side {

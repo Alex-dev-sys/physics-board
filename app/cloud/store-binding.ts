@@ -27,6 +27,36 @@ function setField(target: Record<string, unknown>, key: string, value: FieldValu
  else delete target[key]
 }
 
+/**
+ * Two people can put frames or groups into each other at the same moment. The
+ * editor never finishes looking for the page of such shapes, so every reader
+ * moves the same one, with the smallest id, back to the first page.
+ */
+function breakParentCycles(records: Map<string, TLRecord>) {
+ const parentOf = (id: string) => {
+  const record = records.get(id)
+  return record?.typeName === 'shape' && records.get(record.parentId)?.typeName === 'shape' ? record.parentId as string : undefined
+ }
+ let page: string | undefined
+ const checked = new Set<string>()
+ for (const start of records.keys()) {
+  const path = new Set<string>()
+  let id: string | undefined = start
+  while (id && !checked.has(id) && !path.has(id)) {
+   path.add(id)
+   id = parentOf(id)
+  }
+  if (id && path.has(id)) {
+   const chain = [...path]
+   const first = chain.slice(chain.indexOf(id)).sort()[0]
+   page ??= [...records.values()].filter(record => record.typeName === 'page').map(record => record.id as string).sort()[0]
+   if (!page) throw new Error('Missing board page')
+   records.set(first, { ...records.get(first), parentId: page } as TLRecord)
+  }
+  for (const seen of path) checked.add(seen)
+ }
+}
+
 export function readCloudRecords(doc: Y.Doc): TLStoreSnapshot['store'] {
  const { legacy, base, fields } = recordMaps(doc)
  const records = new Map<string, TLRecord>()
@@ -60,6 +90,7 @@ export function readCloudRecords(doc: Y.Doc): TLStoreSnapshot['store'] {
   changes.set(id, updated)
  }
  for (const [id, record] of changes) records.set(id, record as unknown as TLRecord)
+ breakParentCycles(records)
  return Object.fromEntries(records) as TLStoreSnapshot['store']
 }
 
@@ -77,6 +108,8 @@ export function validateCloudRecords(records: TLStoreSnapshot['store']) {
   const type = Object.hasOwn(schema.types, record.typeName) && schema.types[record.typeName]
   if (!type || type.scope !== 'document' || !type.isId(id)) throw new Error('Invalid board record type')
   type.validate(record)
+  // Everything physical is measured in grid cells. The app never changes their size of 10.
+  if (record.typeName === 'document' && !(record.gridSize >= 1 && record.gridSize <= 100)) throw new Error('Invalid grid size')
  }
 }
 
@@ -262,6 +295,10 @@ export function bindCloudStore(doc: Y.Doc, store: TLStore, { merge = false } = {
    ...Array.from(fieldChanges ?? [], key => key.split(delimiter, 1)[0]),
    ...legacyChanged ? [...Object.keys(records), ...Object.keys(store.getStoreSnapshot().store)] : [],
   ]) as Set<TLRecord['id']>
+  // A cycle closed or opened by this change may move a shape the change does not mention.
+  if (fieldChanges || baseChanges) for (const record of Object.values(records)) {
+   if (record.typeName === 'shape' && store.has(record.id) && (store.get(record.id) as typeof record).parentId !== record.parentId) ids.add(record.id)
+  }
   const put: TLRecord[] = []
   const remove: TLRecord['id'][] = []
   for (const id of ids) {

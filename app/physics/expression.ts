@@ -99,6 +99,19 @@ export function parseExpression(source: string): Expression {
   }
   return base
  }
+ // An argument without brackets takes the numbers, constants and x written next to it: sin 2πx, ln 2(x + 1).
+ // Another function starts a new factor: sin x cos x is a product.
+ function bareArgument(depth: number): Expression {
+  enter(depth)
+  const numeric = peek()?.kind === 'number'
+  let arg = unary(depth + 1)
+  while (true) {
+   const next = peek()
+   const operand = next?.kind === 'number' || next?.kind === 'name' && !Object.hasOwn(functions, next.value)
+   if (!operand && !(numeric && isSymbol('('))) return arg
+   arg = { type: 'binary', op: '*', left: arg, right: power(depth + 1) }
+  }
+ }
  function atom(depth: number): Expression {
   enter(depth)
   const token = tokens[position++]
@@ -115,8 +128,8 @@ export function parseExpression(source: string): Expression {
   if (Object.hasOwn(constants, token.value)) return { type: 'number', value: constants[token.value] }
   if (Object.hasOwn(functions, token.value)) {
    const fn = token.value as FunctionName
-   // sin(x)^2 is (sin x)^2; without brackets, sin x^2 is sin(x^2).
-   return { type: 'call', fn, arg: isSymbol('(') ? atom(depth + 1) : unary(depth + 1) }
+   // sin(x)^2 is (sin x)^2; without brackets, sin x^2 is sin(x^2) and sin 2x is sin(2x).
+   return { type: 'call', fn, arg: isSymbol('(') ? atom(depth + 1) : bareArgument(depth + 1) }
   }
   throw new ExpressionError(`Неизвестное имя «${token.value}». Используйте x, числа и функции вроде sin, sqrt, ln`)
  }
@@ -139,7 +152,8 @@ export function evaluate(node: Expression, x: number): number {
     case '-': return a - b
     case '*': return a * b
     case '/': return a / b
-    case '^': return Math.pow(a, b)
+    // Math.pow(NaN, 0) is 1, which would draw sqrt(x)^0 where the root is undefined.
+    case '^': return Number.isNaN(a) ? NaN : Math.pow(a, b)
    }
   }
  }

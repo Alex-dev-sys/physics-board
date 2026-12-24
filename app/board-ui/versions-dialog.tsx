@@ -3,6 +3,8 @@ import { useCallback, useEffect, useState } from 'react'
 import { X } from 'lucide-react'
 import { TldrawImage } from 'tldraw'
 import { boardShapeUtils } from '../board-shapes'
+import { getRoomMaterialUrl } from '../cloud/rooms'
+import { nameLimit, saveBoard } from '../workspace-data'
 import {
  deleteVersion, lessonVersionNames, listVersions, moveContents, readVersion, restoreVersion, restoreVersionAsCopy, saveVersion,
  versionContents, type BoardVersion,
@@ -12,7 +14,7 @@ type Preview = { version: BoardVersion; snapshot: ReturnType<typeof moveContents
 const time = (value: string) => new Date(value).toLocaleString('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })
 
 /** The owner's lesson history: save «До урока» / «После урока», preview, restore as a new board or over this one. */
-export function VersionsDialog({ room, editorPath, close, notify }: { room: string; editorPath: string; close: () => void; notify: (message: string) => void }) {
+export function VersionsDialog({ room, title, editorPath, close, notify }: { room: string; title: string; editorPath: string; close: () => void; notify: (message: string) => void }) {
  const [versions, setVersions] = useState<BoardVersion[] | null>(null)
  const [revision, setRevision] = useState(0)
  const [preview, setPreview] = useState<Preview | null>(null)
@@ -39,6 +41,12 @@ export function VersionsDialog({ room, editorPath, close, notify }: { room: stri
   const { payload } = await readVersion(room, version.id)
   const contents = versionContents(payload, room)
   const snapshot = moveContents(contents, new Map(contents.files.map(path => [path, path]))).snapshot
+  // The preview has no room of its own to look the files up in.
+  await Promise.all(Object.values(snapshot.store).map(async record => {
+   if (record.typeName !== 'asset' || !record.props.src?.startsWith('asset:cloud/')) return
+   const url = await getRoomMaterialUrl(room, record.props.src.slice('asset:cloud/'.length)).catch(() => null)
+   if (url) record.props.src = url
+  }))
   setConfirming(false)
   setPreview({ version, snapshot, objects: Object.values(contents.records).filter(record => record.typeName === 'shape').length })
  })
@@ -70,7 +78,7 @@ export function VersionsDialog({ room, editorPath, close, notify }: { room: stri
     <div className="version-preview-image" aria-label={`Предпросмотр версии «${preview.version.name}»`}>
      <TldrawImage snapshot={preview.snapshot} shapeUtils={boardShapeUtils} background padding={24} darkMode={false}/>
     </div>
-    <p>{preview.objects} объектов. Открытые на доске файлы показаны карточками.</p>
+    <p>{preview.objects} объектов.</p>
     {copyLink && <p role="status">Новая доска готова: <a href={copyLink} target="_blank" rel="noreferrer">открыть в новой вкладке</a></p>}
     {confirming
      ? <div className="version-confirm" role="alertdialog" aria-label="Восстановить поверх текущей доски">
@@ -95,6 +103,8 @@ export function VersionsDialog({ room, editorPath, close, notify }: { room: stri
       <button disabled={!!busy} onClick={() => setConfirming(true)}>Восстановить поверх…</button>
       <button className="primary" disabled={!!busy} onClick={() => void run('copy', async () => {
        const { token, missing } = await restoreVersionAsCopy(room, preview.version.id)
+       // The list of boards keeps the new room even if this dialog was closed meanwhile.
+       saveBoard({ id: token, kind: 'cloud', title: `${title} — ${preview.version.name}`.slice(0, nameLimit), openedAt: Date.now() })
        setCopyLink(`${location.origin}${editorPath}#cloud=${token}`)
        notify(missing.length ? 'Новая доска создана без файлов: ' + missing.join(', ') : 'Версия восстановлена в новую доску')
       })}>{busy === 'copy' ? 'Копирование…' : 'Восстановить в новую доску'}</button>

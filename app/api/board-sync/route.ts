@@ -45,6 +45,22 @@ async function recoverLegacy(db: SupabaseClient, room: string): Promise<Y.Doc> {
  const recovered = new Y.Doc()
  try {
   let cursor = 0
+  let skipped: { sequence: number; payload: string }[] = []
+  /** Apply entries one by one; returns those that are invalid or need an entry not seen yet. */
+  const applyEach = (rows: typeof skipped) => rows.filter(row => {
+   const candidate = new Y.Doc()
+   try {
+    Y.applyUpdate(candidate, Y.encodeStateAsUpdate(recovered))
+    applyUpdate(candidate, row.payload)
+    validateDocument(candidate, room)
+    Y.applyUpdate(recovered, Y.encodeStateAsUpdate(candidate))
+    return false
+   } catch {
+    return true
+   } finally {
+    candidate.destroy()
+   }
+  })
   while (true) {
    const { data, error } = await db.from('board_updates').select('sequence,payload')
     .eq('room_id', room).gt('sequence', cursor).order('sequence').limit(32)
@@ -61,24 +77,18 @@ async function recoverLegacy(db: SupabaseClient, room: string): Promise<Y.Doc> {
    } catch {
     // A legacy entry may be corrupt. Keep independently valid edits and
     // exclude entries with missing dependencies from the published checkpoint.
-    for (const row of data) {
-     const candidate = new Y.Doc()
-     try {
-      Y.applyUpdate(candidate, Y.encodeStateAsUpdate(recovered))
-      applyUpdate(candidate, row.payload)
-      validateDocument(candidate, room)
-      Y.applyUpdate(recovered, Y.encodeStateAsUpdate(candidate))
-     } catch {
-      console.warn('Skipped invalid legacy board update', room, row.sequence)
-     } finally {
-      candidate.destroy()
-     }
-    }
+    skipped.push(...applyEach(data))
    } finally {
     trial.destroy()
    }
    cursor = Number(data[data.length - 1].sequence)
   }
+  // An entry may have been stored before the one it depends on.
+  for (let left = -1; skipped.length && skipped.length !== left;) {
+   left = skipped.length
+   skipped = applyEach(skipped)
+  }
+  for (const row of skipped) console.warn('Skipped invalid legacy board update', room, row.sequence)
 
   if (!Object.keys(validateDocument(recovered, room, true)).length) {
    const { data, error } = await db.from('board_documents').select('snapshot').eq('room_id', room).single()
@@ -160,7 +170,7 @@ export async function POST(request: Request) {
   return new Response(null, { status: 400 })
  }
  if (!body || typeof body.room !== 'string' || !uuidPattern.test(body.room) ||
-  body.payload !== undefined && (typeof body.payload !== 'string' || body.payload.length > updatePartSize) ||
+  body.payload !== undefined && (typeof body.payload !== 'string' || !body.payload || body.payload.length > updatePartSize) ||
   body.upload !== undefined && (typeof body.upload !== 'string' || !uuidPattern.test(body.upload) || !Number.isInteger(body.parts) || body.parts < 1 || body.parts > maxUpdateParts || body.payload !== undefined) ||
   body.initialize !== undefined && typeof body.initialize !== 'boolean' ||
   body.generation !== undefined && (!Number.isSafeInteger(body.generation) || body.generation < 1) ||
@@ -169,6 +179,8 @@ export async function POST(request: Request) {
  const db = createClient(url, secret, { auth: { autoRefreshToken: false, persistSession: false } })
  try {
   const { data: { user }, error: authError } = await db.auth.getUser(token)
+  // An outage of the sign-in service is not a refusal: the client keeps waiting.
+  if (authError && (!authError.status || authError.status === 429 || authError.status >= 500)) return new Response(null, { status: 503 })
   if (authError || !user) return new Response(null, { status: 401 })
   // Checked on every request, so a role changed by the owner applies to the next write.
   const { data: membership, error: memberError } = await db.from('board_members').select('room_id,role')
@@ -196,7 +208,15 @@ export async function POST(request: Request) {
    payload = data.map(row => row.payload).join('')
   }
 
-  const result = await commit(db, body.room, user.id, payload, body.initialize, body.generation)
+  let actor = user.id
+  if (membership.role !== 'editor') {
+   // A viewer may be the first to open a room from before checkpoints. Recovery adds
+   // nothing of the viewer's, so it is recorded on behalf of the owner.
+   const room = await db.from('board_rooms').select('owner_id').eq('id', body.room).maybeSingle<{ owner_id: string }>()
+   if (room.error) throw room.error
+   if (room.data) actor = room.data.owner_id
+  }
+  const result = await commit(db, body.room, actor, payload, body.initialize, body.generation)
   if ('status' in result) {
    return result.generation ? Response.json({ reason: 'generation', generation: result.generation }, { status: result.status }) : new Response(null, { status: result.status })
   }

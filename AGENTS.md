@@ -7,3 +7,7 @@ This version has breaking changes — APIs, conventions, and file structure may 
 This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
 
 <!-- END:nextjs-agent-rules -->
+
+## Project checks
+
+For board changes use `physics-board-checks` in `.agents/skills/physics-board-checks/SKILL.md`. For React performance or Postgres changes, load only the relevant rules from `vercel:react-best-practices` or `supabase:supabase-postgres-best-practices` when available.

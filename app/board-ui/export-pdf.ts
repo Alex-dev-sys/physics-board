@@ -1,4 +1,4 @@
-import type { Editor, TLShapeId } from 'tldraw'
+import { Box, type Editor, type TLShapeId } from 'tldraw'
 import { collectExportProblems } from '../pdf-shape'
 
 export type ExportScope = 'selection' | 'page'
@@ -22,13 +22,17 @@ export function suggestedOrientation(editor: Editor, scope: ExportScope): Export
  return bounds && bounds.w > bounds.h ? 'landscape' : 'portrait'
 }
 
-/** Names of pictures whose files cannot be read now; they would be missing from the sheet. */
-async function missingImages(editor: Editor, ids: TLShapeId[]): Promise<string[]> {
+function withChildren(editor: Editor, ids: TLShapeId[]) {
  const shapes = new Set<TLShapeId>()
  const visit = (id: TLShapeId) => { shapes.add(id); for (const child of editor.getSortedChildIdsForParent(id)) visit(child) }
  ids.forEach(visit)
+ return [...shapes]
+}
+
+/** Names of pictures whose files cannot be read now; they would be missing from the sheet. */
+async function missingImages(editor: Editor, ids: TLShapeId[]): Promise<string[]> {
  const missing: string[] = []
- await Promise.all([...shapes].map(async id => {
+ await Promise.all(withChildren(editor, ids).map(async id => {
   const shape = editor.getShape(id)
   if (shape?.type !== 'image' && shape?.type !== 'video') return
   const assetId = (shape.props as { assetId?: string | null }).assetId
@@ -56,8 +60,10 @@ async function missingImages(editor: Editor, ids: TLShapeId[]): Promise<string[]
  */
 export async function renderSheet(editor: Editor, options: ExportOptions): Promise<ExportSheet | null> {
  const ids = exportShapeIds(editor, options.scope)
- const bounds = editor.getShapesPageBounds(ids)
- if (!ids.length || !bounds) return null
+ // The same bounds the picture has: parts of shapes hidden by a frame do not count.
+ const visible = withChildren(editor, ids).flatMap(id => editor.getShapeMaskedPageBounds(id) ?? [])
+ if (!visible.length) return null
+ const bounds = Box.Common(visible)
  await document.fonts.ready
  const sheet = options.orientation === 'portrait' ? sheetPortrait : { width: sheetPortrait.height, height: sheetPortrait.width }
  const areaWidth = sheet.width - margin * 2, areaHeight = sheet.height - margin * 2
@@ -69,7 +75,9 @@ export async function renderSheet(editor: Editor, options: ExportOptions): Promi
   missingImages(editor, ids),
  ])
  const bitmap = await createImageBitmap(image.blob)
- const width = contentWidth * scale, height = contentHeight * scale
+ // tldraw leaves out the padding around a single frame or a picture that holds everything else.
+ const inset = Math.max(0, (image.width - bounds.w) / 2)
+ const width = image.width * scale, height = image.height * scale
  const left = (sheet.width - width) / 2, top = (sheet.height - height) / 2
  const canvas = document.createElement('canvas')
  canvas.width = sheet.width
@@ -77,10 +85,10 @@ export async function renderSheet(editor: Editor, options: ExportOptions): Promi
  const context = canvas.getContext('2d')!
  context.fillStyle = '#ffffff'
  context.fillRect(0, 0, sheet.width, sheet.height)
- if (options.grid) {
+ if (options.grid && editor.getDocumentSettings().gridSize > 0) {
   // Grid lines follow the board's own cells, so vectors still read in cells on paper.
   const cell = editor.getDocumentSettings().gridSize * scale
-  const originX = left - (bounds.minX - padding) * scale, originY = top - (bounds.minY - padding) * scale
+  const originX = left - (bounds.minX - inset) * scale, originY = top - (bounds.minY - inset) * scale
   context.save()
   context.beginPath()
   context.rect(margin, margin, areaWidth, areaHeight)

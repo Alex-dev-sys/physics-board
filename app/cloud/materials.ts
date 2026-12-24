@@ -9,7 +9,7 @@ export type { SharedMaterial } from './material-data'
 /** Shared metadata only; files stay in the room's private Storage folder. */
 export class CloudMaterials {
  private readonly materials:Y.Map<SharedMaterial>
- constructor(private readonly doc:Y.Doc,private readonly roomId:string,private readonly client:SupabaseClient,private readonly log:CloudUpdateLog,private readonly persistLocal:()=>Promise<void>=async()=>{}){this.materials=doc.getMap('materials')}
+ constructor(private readonly doc:Y.Doc,readonly roomId:string,private readonly client:SupabaseClient,private readonly log:CloudUpdateLog,private readonly persistLocal:()=>Promise<void>=async()=>{}){this.materials=doc.getMap('materials')}
  watch(callback:(items:SharedMaterial[])=>void):()=>void {
   const emit=()=>callback(Array.from(this.materials.values()).filter(value=>isSharedMaterial(value,this.roomId)))
   this.materials.observe(emit);emit();return()=>this.materials.unobserve(emit)

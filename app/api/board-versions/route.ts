@@ -68,6 +68,8 @@ export async function POST(request: Request) {
  const db = createClient(url, secret, { auth: { autoRefreshToken: false, persistSession: false } })
  try {
   const { data: { user }, error: authError } = await db.auth.getUser(token)
+  // An outage of the sign-in service is not a refusal: the client keeps waiting.
+  if (authError && (!authError.status || authError.status === 429 || authError.status >= 500)) return new Response(null, { status: 503 })
   if (authError || !user) return new Response(null, { status: 401 })
   const owner = await db.from('board_rooms').select('id').eq('id', body.room).eq('owner_id', user.id).maybeSingle()
   if (owner.error) throw owner.error
@@ -86,7 +88,15 @@ export async function POST(request: Request) {
    const { data, error } = await db.from('board_versions').select('name,revision,payload').eq('room_id', body.room).eq('id', body.version).maybeSingle()
    if (error) throw error
    if (!data) return new Response(null, { status: 404 })
-   return Response.json(data)
+   // Vercel limits an ordinary response to 4.5 MB, and a saved board may be larger. A stream has no such limit.
+   const text = new TextEncoder().encode(JSON.stringify(data))
+   let sent = 0
+   return new Response(new ReadableStream<Uint8Array>({
+    pull(controller) {
+     if (sent >= text.length) return controller.close()
+     controller.enqueue(text.subarray(sent, sent += 256 * 1024))
+    },
+   }), { headers: { 'Content-Type': 'application/json' } })
   }
 
   if (body.action === 'delete') {

@@ -6,6 +6,8 @@ export const wordTimeout = 20_000
 
 export class WordPages {
  numPages = 0
+ /** Pictures and charts of the document that the viewer could not draw. */
+ omitted = 0
  private readonly frame = document.createElement('iframe')
  private request = 0
  private closed = false
@@ -66,6 +68,7 @@ export class WordPages {
   }
   if (data.type === 'pages' && !this.numPages && Number.isInteger(data.count) && data.count > 0 && data.count <= 2000) {
    this.numPages = data.count
+   if (Number.isInteger(data.omitted) && data.omitted > 0 && data.omitted < 10_000) this.omitted = data.omitted
    this.pending.resolve()
   } else if (data.type === 'page' && data.request === this.request && data.bitmap instanceof ImageBitmap) {
    this.pending.resolve(data.bitmap)

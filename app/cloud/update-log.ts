@@ -3,7 +3,7 @@ import { isEqual } from '@tldraw/utils'
 import { InstancePresenceRecordType, type TLInstancePresence, type TLRecord } from 'tldraw'
 import * as Y from 'yjs'
 import { CloudSyncRequestError, publishCloudUpdate } from './publish'
-import { readSide, rebasedDocument } from './rebase'
+import { readSide, rebasedDocument, recoverableConflicts } from './rebase'
 import { decodeUpdate, encodeUpdate, unsavedUpdate, uuidPattern } from './wire'
 
 /**
@@ -171,11 +171,15 @@ export class CloudUpdateLog {
   const mine = readSide(this.doc)
   // Without a confirmed base every local difference is uncertain: the server
   // version is kept and the local one is offered for recovery.
-  const known = Object.keys(readSide(this.serverDoc).records).length > 0
-  const rebased = rebasedDocument(bytes, known ? readSide(this.serverDoc) : mine, mine)
+  const confirmed = readSide(this.serverDoc)
+  const known = Object.keys(confirmed.records).length > 0
+  // Picture windows cannot be offered for recovery, so without a base they are kept.
+  const rebased = rebasedDocument(bytes, known ? confirmed : { records: mine.records, materials: {} }, mine)
   const base = new Y.Doc()
   Y.applyUpdate(base, bytes, remoteOrigin)
-  const conflicts = known ? rebased.conflicts : Object.values(mine.records).filter(record => !isEqual(record, readSide(base).records[record.id]))
+  const theirs = readSide(base).records
+  const conflicts = known ? rebased.conflicts
+   : recoverableConflicts(Object.values(mine.records).filter(record => !isEqual(record, theirs[record.id])), theirs, mine.records)
   const previous = this.doc, previousBase = this.serverDoc
   previous.off('update', this.onUpdate)
   this.doc = rebased.doc
@@ -231,6 +235,12 @@ export class CloudUpdateLog {
       this.schedule()
       return
      }
+     if (error instanceof CloudSyncRequestError && error.status === 409) {
+      // Others were saving at the same time. The connection is fine: try again shortly.
+      this.lastProblem = 'offline'
+      setTimeout(() => { if (!this.closed) this.schedule() }, Math.random() * 600)
+      return
+     }
      if (error instanceof CloudSyncRequestError && [413, 422].includes(error.status)) {
       this.rejectedVersion = version
       this.rejectedStatus = problemFor(error)
@@ -240,6 +250,9 @@ export class CloudUpdateLog {
     }
     if (this.closed) return
     this.upload = null
+    // The server has these edits now. If it also rebuilt the board, the merge must not take
+    // them for new ones: that would undo a later edit or bring back what a restore removed.
+    Y.applyUpdate(this.serverDoc, bytes, remoteOrigin)
     await this.pull()
     if (this.closed) return
     if (this.revision < revision) throw new Error('Не удалось подтвердить сохранение')

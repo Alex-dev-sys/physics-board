@@ -1,11 +1,11 @@
 'use client'
 import { useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { createShapeId, type Editor, type TLShapeId, type VecLike } from 'tldraw'
+import { createShapeId, type Editor, type TLPageId, type TLShapeId, type TLShapePartial, type VecLike } from 'tldraw'
 import { X } from 'lucide-react'
 import { physicsLimits } from '../pdf-schema.mjs'
 import { ExpressionError, parseExpression } from './expression'
-import { formatNumber, renderFormula, rotateVector, vectorCaption, vectorValues } from './values'
+import { renderFormula, rotateVector, vectorCaption, vectorValues } from './values'
 import { physicsEditEvent, vectorRotation, type FormulaShape, type GraphShape, type VectorShape } from './shapes'
 
 export type PhysicsKind = 'formula' | 'vector' | 'graph'
@@ -111,7 +111,9 @@ function FormulaEditor({ editor, shape, at, close }: { editor: Editor; shape?: F
   const element = field.current
   if (!element) return
   const start = element.selectionStart, end = element.selectionEnd
-  const next = (latex.slice(0, start) + before + latex.slice(start, end) + after + latex.slice(end)).slice(0, physicsLimits.formula)
+  const next = latex.slice(0, start) + before + latex.slice(start, end) + after + latex.slice(end)
+  // Cutting the result to the limit would silently drop the end of the formula.
+  if (next.length > physicsLimits.formula) return
   // Update the field now, so the caret lands inside the inserted brackets before the next key.
   flushSync(() => setLatex(next))
   element.focus()
@@ -121,8 +123,8 @@ function FormulaEditor({ editor, shape, at, close }: { editor: Editor; shape?: F
  const save = async () => {
   const size = await measureFormula(rendered.html, latex)
   if (editor.isDisposed) return
-  if (shape) {
-   if (!editor.getShape(shape.id)) return close()
+  // If another participant deleted the formula meanwhile, the text is saved as a new one.
+  if (shape && editor.getShape(shape.id)) {
    editor.markHistoryStoppingPoint('Изменить формулу')
    editor.updateShape<FormulaShape>({ id: shape.id, type: 'formula', props: { latex, ...size } })
   } else {
@@ -155,7 +157,20 @@ function NumberField({ label, value, onChange, step = 'any' }: { label: string; 
  return <label className="physics-field"><span>{label}</span><input inputMode="decimal" value={value} step={step} onChange={event => onChange(event.target.value)}/></label>
 }
 const parseNumber = (value: string) => Number(value.trim().replace(',', '.').replace('−', '-'))
-const toText = (value: number) => formatNumber(value, 4).replace('−', '-')
+/** Exact enough to be written back: 12 significant digits hide only floating-point noise. */
+const toText = (value: number) => Number(value.toPrecision(12)).toString().replace('.', ',')
+/** Projections are shown rounded; an untouched field keeps its exact value. */
+const toShortText = (value: number) => Number(value.toPrecision(5)).toString().replace('.', ',')
+
+/** Save a dialog's changes, or bring the object back if another participant deleted it meanwhile. */
+function saveObject<T extends VectorShape | GraphShape>(editor: Editor, shape: T, props: Partial<T['props']>) {
+ if (editor.getShape(shape.id)) {
+  editor.updateShape({ id: shape.id, type: shape.type, props } as TLShapePartial)
+  return
+ }
+ const onPage = editor.getShape(shape.parentId as TLShapeId) || editor.getPage(shape.parentId as TLPageId)
+ editor.createShape({ type: shape.type, x: shape.x, y: shape.y, rotation: shape.rotation, ...(onPage ? { parentId: shape.parentId } : {}), props: { ...shape.props, ...props } } as TLShapePartial)
+}
 
 /** The projections are on the page axes, so a rotated vector shows and takes the values it has as drawn. */
 function VectorEditor({ editor, shape, close }: { editor: Editor; shape: VectorShape; close: () => void }) {
@@ -164,24 +179,30 @@ function VectorEditor({ editor, shape, close }: { editor: Editor; shape: VectorS
  const [label, setLabel] = useState(shape.props.label)
  const [unit, setUnit] = useState(shape.props.unit)
  const [perCell, setPerCell] = useState(toText(shape.props.perCell))
- const [fx, setFx] = useState(toText(initial.fx))
- const [fy, setFy] = useState(toText(initial.fy))
+ const [fx, setFx] = useState(toShortText(initial.fx))
+ const [fy, setFy] = useState(toShortText(initial.fy))
  const [projections, setProjections] = useState(shape.props.projections)
- const scale = parseNumber(perCell), x = parseNumber(fx), y = parseNumber(fy)
+ const read = (text: string, value: number, format = toText) => text === format(value) ? value : parseNumber(text)
+ const scale = read(perCell, shape.props.perCell), x = read(fx, initial.fx, toShortText), y = read(fy, initial.fy, toShortText)
  const error = !(scale > 0) ? 'Масштаб должен быть больше нуля' : !Number.isFinite(x) || !Number.isFinite(y) ? 'Проекции должны быть числами' :
   Math.abs(x / scale) > 500 || Math.abs(y / scale) > 500 ? 'Вектор не помещается на доске: увеличьте масштаб' : ''
  const preview = error ? '' : vectorCaption(label, unit, vectorValues(x / scale * grid, -y / scale * grid, grid, scale))
  const save = () => {
   if (error) return
-  const current = editor.getShape<VectorShape>(shape.id)
-  if (!current) return close()
+  const current = editor.getShape<VectorShape>(shape.id) ?? shape
+  // Only what was edited here is written, so changes others made meanwhile stay.
+  const props: Partial<VectorShape['props']> = {}
+  if (label !== shape.props.label) props.label = label.slice(0, physicsLimits.label)
+  if (unit !== shape.props.unit) props.unit = unit.slice(0, physicsLimits.unit)
+  if (projections !== shape.props.projections) props.projections = projections
   // Back from page directions into the vector's own, using its rotation now.
-  const local = rotateVector(x / scale * grid, -y / scale * grid, -vectorRotation(editor, current))
+  if (scale !== shape.props.perCell || x !== initial.fx || y !== initial.fy) {
+   const rotation = editor.getShape(shape.id) ? vectorRotation(editor, current) : shape.rotation
+   const local = rotateVector(x / scale * grid, -y / scale * grid, -rotation)
+   Object.assign(props, { perCell: scale, dx: local.x, dy: local.y })
+  }
   editor.markHistoryStoppingPoint('Изменить вектор')
-  editor.updateShape<VectorShape>({ id: shape.id, type: 'vector', props: {
-   label: label.slice(0, physicsLimits.label), unit: unit.slice(0, physicsLimits.unit), perCell: scale, projections,
-   dx: local.x, dy: local.y,
-  } })
+  saveObject(editor, shape, props)
   close()
  }
  return <Dialog title="Вектор" close={close} save={save} saveLabel="Сохранить">
@@ -203,7 +224,8 @@ function GraphEditor({ editor, shape, close }: { editor: Editor; shape: GraphSha
  const [expression, setExpression] = useState(p.expression)
  const [range, setRange] = useState({ xMin: toText(p.xMin), xMax: toText(p.xMax), yMin: toText(p.yMin), yMax: toText(p.yMax), step: toText(p.step) })
  const [xLabel, setXLabel] = useState(p.xLabel), [yLabel, setYLabel] = useState(p.yLabel)
- const numbers = { xMin: parseNumber(range.xMin), xMax: parseNumber(range.xMax), yMin: parseNumber(range.yMin), yMax: parseNumber(range.yMax), step: parseNumber(range.step) }
+ const read = (key: keyof typeof range) => range[key] === toText(p[key]) ? p[key] : parseNumber(range[key])
+ const numbers = { xMin: read('xMin'), xMax: read('xMax'), yMin: read('yMin'), yMax: read('yMax'), step: read('step') }
  let error = ''
  try { parseExpression(expression) } catch (cause) { error = cause instanceof ExpressionError ? cause.message : 'Ошибка в выражении' }
  if (!error) {
@@ -215,9 +237,11 @@ function GraphEditor({ editor, shape, close }: { editor: Editor; shape: GraphSha
  const set = (key: keyof typeof range) => (value: string) => setRange(current => ({ ...current, [key]: value }))
  const save = () => {
   if (error) return
-  if (!editor.getShape(shape.id)) return close()
+  // Only what was edited here is written, so changes others made meanwhile stay.
+  const edited = { expression, ...numbers, xLabel: xLabel.slice(0, physicsLimits.axisLabel), yLabel: yLabel.slice(0, physicsLimits.axisLabel) }
+  const props = Object.fromEntries(Object.entries(edited).filter(([key, value]) => value !== p[key as keyof typeof edited])) as Partial<GraphShape['props']>
   editor.markHistoryStoppingPoint('Изменить график')
-  editor.updateShape<GraphShape>({ id: shape.id, type: 'graph', props: { expression, ...numbers, xLabel: xLabel.slice(0, physicsLimits.axisLabel), yLabel: yLabel.slice(0, physicsLimits.axisLabel) } })
+  saveObject(editor, shape, props)
   close()
  }
  return <Dialog title="График" close={close} save={save} saveLabel="Сохранить">
