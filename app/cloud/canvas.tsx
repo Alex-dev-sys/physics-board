@@ -6,8 +6,9 @@ import { Tldraw, createTLStore, getUserPreferences, getDefaultUserPresence, Inst
 import { getCloudClient, ensureAnonymousSession } from './client'
 import { CloudAccessDenied, CloudRoomNotFound, cloudRole, resolveCloudRoom, getRoomMaterialUrl, uploadRoomMaterial, type CloudRole } from './rooms'
 import { CloudSyncRequestError } from './publish'
+import { LiveEdits } from './live-edits'
 import { CloudUpdateLog, type CloudSyncStatus, type GenerationSwitch } from './update-log'
-import { bindCloudStore, moveLegacyPdfsToBoard, NewerBoardVersionError, validateCloudDocument } from './store-binding'
+import { bindCloudStore, readCloudRecords, moveLegacyPdfsToBoard, NewerBoardVersionError, validateCloudDocument } from './store-binding'
 
 const outdatedMessage = 'Доска создана в новой версии приложения. Обновите страницу — ваши правки сохранены в этом браузере.'
 import { CloudMaterials, type SharedMaterial } from './materials'
@@ -89,6 +90,7 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
   const watchWrites = (persistence: IndexeddbPersistence) => {
    void persistence._db.then(db => db.addEventListener('abort', () => { if (!disposed) onLocalFailure?.() })).catch(() => {})
   }
+  let live: LiveEdits | undefined
   let unbind: (() => void) | undefined, stopPresence: (() => void) | undefined, stopMaterials: (() => void) | undefined
   let retry: ReturnType<typeof setTimeout> | undefined
   const key = 'physics-board-room-' + token
@@ -218,6 +220,7 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
       onStatus('failed')
      }
     }, peers => {
+     live?.setPeers(peers.length)
      if (disposed || !unbind) return
      const next = new Set(peers.map(peer => peer.id))
      const removed = [...previousPeers].filter(id => !next.has(id))
@@ -230,6 +233,8 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
      generation: knownGeneration,
      base: copy.base,
      flush: () => boardStore._flushHistory(),
+     previewed: () => !!live?.active,
+     drawing: () => !!live?.busy,
      adopt: generation => rememberGeneration(room, { generation, name }),
      switch: change => {
       if (disposed) return
@@ -321,7 +326,8 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
     }
 
     function bindDocument(merge: boolean) {
-     unbind = bindCloudStore(document, boardStore, { merge })
+     unbind = bindCloudStore(document, boardStore, { merge, holds: (id, record) => !!live?.holds(id, record) })
+     live?.reset()
      const materials = new CloudMaterials(document, room, client, active, async () => {
       boardStore._flushHistory()
       const working = idb, baseline = baseIdb
@@ -344,6 +350,8 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
       const info = getDefaultUserPresence(boardStore, getUserPreferences())
       if (info) active.setPresence(InstancePresenceRecordType.create({ ...info, id: presenceId }))
      })
+     live = new LiveEdits(client, room, boardStore, () => readCloudRecords(document), () => access === 'owner' || access === 'editor')
+     live.start()
      setStore(boardStore)
     }
 
@@ -371,6 +379,7 @@ export function CloudCanvas({token,onMount,components,onStatus,onReady,onMateria
    disposed = true
    if (retry) clearTimeout(retry)
    unbind?.()
+   live?.stop()
    stopPresence?.()
    stopMaterials?.()
    void (async () => {

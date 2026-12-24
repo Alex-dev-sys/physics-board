@@ -6,6 +6,7 @@ export default defineConfig({
   testMatch: [
     '**/physics-math.spec.ts',
     '**/release-review.spec.ts',
+    '**/live-edits.spec.ts',
     '**/camera-follow.spec.ts',
     '**/cloud-file-upload.spec.ts',
     '**/cloud-generation.spec.ts',

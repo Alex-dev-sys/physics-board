@@ -1,6 +1,10 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { POST } from '../app/api/board-sync/route'
 
+// tldraw may wait for frames, which Node does not have.
+globalThis.requestAnimationFrame ??= callback => Number(setTimeout(() => callback(Date.now()), 16))
+globalThis.cancelAnimationFrame ??= clearTimeout
+
 export type Role = 'owner' | 'editor' | 'viewer'
 type Row = Record<string, unknown>
 

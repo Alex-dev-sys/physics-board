@@ -4,6 +4,7 @@ import { InstancePresenceRecordType, type TLInstancePresence, type TLRecord } fr
 import * as Y from 'yjs'
 import { CloudSyncRequestError, publishCloudUpdate } from './publish'
 import { readSide, rebasedDocument, recoverableConflicts } from './rebase'
+import { messageInterval, RecentSenders } from './live-edits'
 import { decodeUpdate, encodeUpdate, unsavedUpdate, uuidPattern } from './wire'
 
 /**
@@ -41,6 +42,10 @@ export type GenerationOptions = {
  base?: Y.Doc
  /** Write pending editor changes into the working document. */
  flush?: () => void
+ /** Others already see edits as they are made, so saving may gather more of them. */
+ previewed?: () => boolean
+ /** This person is drawing: their edits need the message limit more than the cursor does. */
+ drawing?: () => boolean
  /** First server generation seen by a copy that did not know one. */
  adopt?: (generation: number) => void
  /** Called synchronously: bind the editor and materials to change.doc. */
@@ -52,6 +57,7 @@ export class CloudUpdateLog {
  private generation: number | null
  private readonly presenceKey = crypto.randomUUID()
  private readonly peers = new Map<string, TLInstancePresence>()
+ private readonly moving = new RecentSenders()
  private channel: RealtimeChannel | null = null
  private presence: TLInstancePresence | null = null
  private connected = false
@@ -133,7 +139,8 @@ export class CloudUpdateLog {
   this.timer = setTimeout(() => {
    this.timer = null
    this.refresh()
-  }, 200)
+   // Each save makes every participant download the board.
+  }, this.options.previewed?.() ? 800 : 200)
  }
 
  private run(): Promise<void> {
@@ -324,6 +331,7 @@ export class CloudUpdateLog {
   const peer = this.parsePresence(key, value)
   if (!peer) return false
   this.peers.set(key, peer)
+  this.moving.note(key)
   return true
  }
 
@@ -358,7 +366,7 @@ export class CloudUpdateLog {
    void this.channel.send({
     type: 'broadcast', event: 'cursor', payload: { key: this.presenceKey, presence: this.presence },
    }).catch(() => {})
-  }, 100)
+  }, Math.max(this.options.drawing?.() ? 250 : 0, messageInterval(this.peers.size, this.moving.count + 1, 30, 100)))
  }
 
  async stop() {

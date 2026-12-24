@@ -57,6 +57,19 @@ function breakParentCycles(records: Map<string, TLRecord>) {
  }
 }
 
+/** Whether these records would close a loop of parents together with the ones already shown. */
+export function hasParentCycle(records: TLRecord[], shown: (id: string) => TLRecord | undefined) {
+ const added = new Map(records.map(record => [record.id as string, record]))
+ return records.some(record => {
+  const path = new Set<string>()
+  for (let current: TLRecord | undefined = record; current?.typeName === 'shape'; current = added.get(current.parentId) ?? shown(current.parentId)) {
+   if (path.has(current.id)) return true
+   path.add(current.id)
+  }
+  return false
+ })
+}
+
 export function readCloudRecords(doc: Y.Doc): TLStoreSnapshot['store'] {
  const { legacy, base, fields } = recordMaps(doc)
  const records = new Map<string, TLRecord>()
@@ -249,9 +262,10 @@ function writeFields(fields: Y.Map<FieldValue>, before: TLRecord, after: TLRecor
 /**
  * Bind collaborative document records while leaving session and presence local.
  * With `merge`, an already bound store keeps its camera, selection and undo
- * history and only receives the records that differ.
+ * history and only receives the records that differ. `holds` names objects
+ * whose newer preview must stay on screen for now.
  */
-export function bindCloudStore(doc: Y.Doc, store: TLStore, { merge = false } = {}): () => void {
+export function bindCloudStore(doc: Y.Doc, store: TLStore, { merge = false, holds }: { merge?: boolean; holds?: (id: TLRecord['id'], record: TLRecord | undefined) => boolean } = {}): () => void {
  const { legacy, base, fields } = recordMaps(doc)
  const storeSnapshot = validateCloudDocument(doc)
  if (merge) {
@@ -302,6 +316,7 @@ export function bindCloudStore(doc: Y.Doc, store: TLStore, { merge = false } = {
   const put: TLRecord[] = []
   const remove: TLRecord['id'][] = []
   for (const id of ids) {
+   if (holds?.(id, records[id])) continue
    if (records[id]) put.push(records[id])
    else if (store.has(id)) remove.push(id)
   }
